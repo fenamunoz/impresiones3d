@@ -1234,6 +1234,182 @@ def crear_excel_historial(impresiones_df, pagos_df, gastos_df):
 # CALLBACKS
 # =========================================================
 
+@st.dialog("✏️ Editar impresión", width="large")
+def editar_impresion_desde_fila(registro):
+    id_impresion = int(registro["id"])
+    st.caption(f"Impresión #{id_impresion} · {registro['persona']} · {registro['modelo']}")
+    e1, e2 = st.columns(2)
+
+    with e1:
+        editar_fecha = st.date_input(
+            "Fecha",
+            value=registro["fecha"].date(),
+            format="DD/MM/YYYY",
+            key=f"editar_imp_fecha_{id_impresion}"
+        )
+
+        editar_persona = st.selectbox(
+            "Persona",
+            DESTINOS,
+            index=DESTINOS.index(
+                registro["persona"]
+            ),
+            key=f"editar_imp_persona_{id_impresion}"
+        )
+
+        editar_modelo = st.text_input(
+            "Modelo",
+            value=str(registro["modelo"]),
+            key=f"editar_imp_modelo_{id_impresion}"
+        )
+
+        horas_actuales, minutos_actuales = separar_duracion(
+            registro["horas"]
+        )
+
+        editar_tiempo_horas_col, editar_tiempo_minutos_col = st.columns(2)
+
+        with editar_tiempo_horas_col:
+            editar_horas_enteras = st.number_input(
+                "Horas",
+                min_value=0,
+                value=horas_actuales,
+                step=1,
+                key=f"editar_imp_horas_{id_impresion}"
+            )
+
+        with editar_tiempo_minutos_col:
+            editar_minutos = st.number_input(
+                "Minutos",
+                min_value=0,
+                max_value=59,
+                value=minutos_actuales,
+                step=1,
+                key=f"editar_imp_minutos_{id_impresion}"
+            )
+
+        editar_horas = editar_horas_enteras + editar_minutos / 60
+
+    with e2:
+        editar_gramos = numero_seguro(registro["gramos"])
+        st.number_input(
+            "Gramos del modelo",
+            min_value=0.0,
+            value=editar_gramos,
+            step=1.0,
+            disabled=True,
+            key=f"editar_imp_gramos_{id_impresion}"
+        )
+        st.caption(
+            "El consumo de material y la purga quedan amarrados al inventario "
+            "y no se editan desde el historial."
+        )
+
+        editar_costo_texto = st.text_input(
+            "Costo total ($)",
+            value=formatear_clp(
+                registro["costo_total"]
+            ),
+            key=f"editar_imp_costo_{id_impresion}"
+        )
+        editar_costo = parsear_clp(
+            editar_costo_texto
+        )
+
+        if editar_persona == "Todos":
+            editar_precio_venta = 0
+            editar_ganancia = 0
+            st.caption(f"Costo compartido: {formatear_clp(editar_costo / len(PERSONAS))} por persona (aprox.).")
+        else:
+            editar_precio_venta_texto = st.text_input(
+                "Precio venta ($)", value=formatear_clp(registro["precio_venta"]),
+                key=f"editar_imp_venta_{id_impresion}",
+                help="Si acordaron otro precio final, ingrésalo aquí, guarda y valida el pago en la fila de la venta.",
+            )
+            editar_precio_venta = parsear_clp(editar_precio_venta_texto)
+            editar_ganancia = editar_precio_venta - editar_costo
+        st.metric("Ganancia (precio de venta menos costo)", formatear_clp(editar_ganancia))
+
+    guardar_col, eliminar_col = st.columns(2)
+
+    with guardar_col:
+        if st.button(
+            "💾 Guardar cambios",
+            type="primary",
+            use_container_width=True
+        ):
+            actualizar_impresion(
+                id_impresion,
+                editar_fecha.isoformat(),
+                editar_persona,
+                editar_modelo,
+                editar_horas,
+                editar_gramos,
+                editar_costo,
+                editar_precio_venta,
+                editar_ganancia
+            )
+
+            st.session_state["mensaje"] = (
+                "Impresión actualizada ✅"
+            )
+
+            st.rerun()
+
+    with eliminar_col:
+        if st.button(
+            "🗑️ Eliminar impresión",
+            use_container_width=True,
+            key=f"pedir_eliminar_imp_{id_impresion}"
+        ):
+            st.session_state[
+                "confirmar_eliminar_imp_id"
+            ] = id_impresion
+
+        if (
+            st.session_state.get(
+                "confirmar_eliminar_imp_id"
+            )
+            == id_impresion
+        ):
+            st.warning(
+                "¿Seguro que quieres eliminar esta impresión? "
+                "Esta acción no se puede deshacer."
+            )
+
+            confirmar_col, cancelar_col = st.columns(2)
+
+            with confirmar_col:
+                if st.button(
+                    "Sí, eliminar",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"confirmar_eliminar_imp_{id_impresion}"
+                ):
+                    devolver_stock_impresion(id_impresion)
+                    eliminar_impresion(id_impresion)
+                    st.session_state.pop(
+                        "confirmar_eliminar_imp_id",
+                        None
+                    )
+                    st.session_state["mensaje"] = (
+                        "Impresión eliminada y filamento devuelto al inventario 🗑️🧵"
+                    )
+                    st.rerun()
+
+            with cancelar_col:
+                if st.button(
+                    "Cancelar",
+                    use_container_width=True,
+                    key=f"cancelar_eliminar_imp_{id_impresion}"
+                ):
+                    st.session_state.pop(
+                        "confirmar_eliminar_imp_id",
+                        None
+                    )
+                    st.rerun(scope="fragment")
+
+
 def seleccionar_destino(nombre):
     st.session_state["destino"] = nombre
 
@@ -3155,15 +3331,21 @@ if pagina_activa == "📋 Historial":
                 "Pago"
             ]
 
-            anchos = [0.45, 1, 0.85, 2.7, 1.55, 0.65, 0.95, 1, 1, 1.4]
+            anchos = [0.65, 0.45, 1, 0.85, 2.7, 1.55, 0.65, 0.95, 1, 1, 1.4]
             with st.container(border=True):
                 encabezados = st.columns(anchos, gap="small")
-                for columna, nombre in zip(encabezados, tabla_impresiones.columns):
+                for columna, nombre in zip(encabezados[1:], tabla_impresiones.columns):
                     columna.markdown(f"**{nombre}**")
 
                 for indice, fila in tabla_impresiones.iterrows():
                     celdas = st.columns(anchos, gap="small", vertical_alignment="center")
-                    for celda, valor in zip(celdas[:-1], fila.iloc[:-1]):
+                    if celdas[0].button(
+                        "✏️", key=f"abrir_impresion_{int(fila['ID'])}",
+                        help=f"Editar impresión #{fila['ID']} · {fila['Modelo']}",
+                    ):
+                        st.session_state.pop("confirmar_eliminar_imp_id", None)
+                        editar_impresion_desde_fila(visibles.loc[indice])
+                    for celda, valor in zip(celdas[1:-1], fila.iloc[:-1]):
                         celda.text(str(valor))
 
                     pago = celdas[-1]
@@ -3190,206 +3372,6 @@ if pagina_activa == "📋 Historial":
                                 st.session_state["mensaje"] = f"Pago de {fila['Precio venta']} {estado}."
                             else:
                                 st.session_state["mensaje"] = "La venta ya cambió. Revisa su estado en el historial."
-                            st.rerun()
-
-            st.divider()
-            st.write("### ✏️ Editar impresión")
-
-            opciones_impresiones = {}
-
-            for _, fila in visibles.iterrows():
-                texto = (
-                    f"ID {fila['id']} | "
-                    f"{fila['persona']} | "
-                    f"{fila['modelo']}"
-                )
-                opciones_impresiones[
-                    texto
-                ] = int(fila["id"])
-
-            seleccion_impresion = st.selectbox(
-                "Selecciona un registro",
-                list(opciones_impresiones.keys()),
-                key="editar_impresion_select"
-            )
-
-            id_impresion = opciones_impresiones[
-                seleccion_impresion
-            ]
-
-            registro = visibles[
-                visibles["id"] == id_impresion
-            ].iloc[0]
-
-            e1, e2 = st.columns(2)
-
-            with e1:
-                editar_fecha = st.date_input(
-                    "Fecha",
-                    value=registro["fecha"].date(),
-                    format="DD/MM/YYYY",
-                    key=f"editar_imp_fecha_{id_impresion}"
-                )
-
-                editar_persona = st.selectbox(
-                    "Persona",
-                    DESTINOS,
-                    index=DESTINOS.index(
-                        registro["persona"]
-                    ),
-                    key=f"editar_imp_persona_{id_impresion}"
-                )
-
-                editar_modelo = st.text_input(
-                    "Modelo",
-                    value=str(registro["modelo"]),
-                    key=f"editar_imp_modelo_{id_impresion}"
-                )
-
-                horas_actuales, minutos_actuales = separar_duracion(
-                    registro["horas"]
-                )
-
-                editar_tiempo_horas_col, editar_tiempo_minutos_col = st.columns(2)
-
-                with editar_tiempo_horas_col:
-                    editar_horas_enteras = st.number_input(
-                        "Horas",
-                        min_value=0,
-                        value=horas_actuales,
-                        step=1,
-                        key=f"editar_imp_horas_{id_impresion}"
-                    )
-
-                with editar_tiempo_minutos_col:
-                    editar_minutos = st.number_input(
-                        "Minutos",
-                        min_value=0,
-                        max_value=59,
-                        value=minutos_actuales,
-                        step=1,
-                        key=f"editar_imp_minutos_{id_impresion}"
-                    )
-
-                editar_horas = editar_horas_enteras + editar_minutos / 60
-
-            with e2:
-                editar_gramos = numero_seguro(registro["gramos"])
-                st.number_input(
-                    "Gramos del modelo",
-                    min_value=0.0,
-                    value=editar_gramos,
-                    step=1.0,
-                    disabled=True,
-                    key=f"editar_imp_gramos_{id_impresion}"
-                )
-                st.caption(
-                    "El consumo de material y la purga quedan amarrados al inventario "
-                    "y no se editan desde el historial."
-                )
-
-                editar_costo_texto = st.text_input(
-                    "Costo total ($)",
-                    value=formatear_clp(
-                        registro["costo_total"]
-                    ),
-                    key=f"editar_imp_costo_{id_impresion}"
-                )
-                editar_costo = parsear_clp(
-                    editar_costo_texto
-                )
-
-                if editar_persona == "Todos":
-                    editar_precio_venta = 0
-                    editar_ganancia = 0
-                    st.caption(f"Costo compartido: {formatear_clp(editar_costo / len(PERSONAS))} por persona (aprox.).")
-                else:
-                    editar_precio_venta_texto = st.text_input(
-                        "Precio venta ($)", value=formatear_clp(registro["precio_venta"]),
-                        key=f"editar_imp_venta_{id_impresion}",
-                        help="Si acordaron otro precio final, ingrésalo aquí, guarda y valida el pago en la fila de la venta.",
-                    )
-                    editar_precio_venta = parsear_clp(editar_precio_venta_texto)
-                    editar_ganancia = editar_precio_venta - editar_costo
-                st.metric("Ganancia (precio de venta menos costo)", formatear_clp(editar_ganancia))
-
-            guardar_col, eliminar_col = st.columns(2)
-
-            with guardar_col:
-                if st.button(
-                    "💾 Guardar cambios",
-                    type="primary",
-                    use_container_width=True
-                ):
-                    actualizar_impresion(
-                        id_impresion,
-                        editar_fecha.isoformat(),
-                        editar_persona,
-                        editar_modelo,
-                        editar_horas,
-                        editar_gramos,
-                        editar_costo,
-                        editar_precio_venta,
-                        editar_ganancia
-                    )
-
-                    st.session_state["mensaje"] = (
-                        "Impresión actualizada ✅"
-                    )
-
-                    st.rerun()
-
-            with eliminar_col:
-                if st.button(
-                    "🗑️ Eliminar impresión",
-                    use_container_width=True,
-                    key=f"pedir_eliminar_imp_{id_impresion}"
-                ):
-                    st.session_state[
-                        "confirmar_eliminar_imp_id"
-                    ] = id_impresion
-
-                if (
-                    st.session_state.get(
-                        "confirmar_eliminar_imp_id"
-                    )
-                    == id_impresion
-                ):
-                    st.warning(
-                        "¿Seguro que quieres eliminar esta impresión? "
-                        "Esta acción no se puede deshacer."
-                    )
-
-                    confirmar_col, cancelar_col = st.columns(2)
-
-                    with confirmar_col:
-                        if st.button(
-                            "Sí, eliminar",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"confirmar_eliminar_imp_{id_impresion}"
-                        ):
-                            devolver_stock_impresion(id_impresion)
-                            eliminar_impresion(id_impresion)
-                            st.session_state.pop(
-                                "confirmar_eliminar_imp_id",
-                                None
-                            )
-                            st.session_state["mensaje"] = (
-                                "Impresión eliminada y filamento devuelto al inventario 🗑️🧵"
-                            )
-                            st.rerun()
-
-                    with cancelar_col:
-                        if st.button(
-                            "Cancelar",
-                            use_container_width=True,
-                            key=f"cancelar_eliminar_imp_{id_impresion}"
-                        ):
-                            st.session_state.pop(
-                                "confirmar_eliminar_imp_id",
-                                None
-                            )
                             st.rerun()
 
     # -----------------------------------------------------
