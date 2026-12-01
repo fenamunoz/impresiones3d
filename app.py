@@ -22,7 +22,7 @@ st.set_page_config(
 
 FONDO = "Fondo común"
 PERSONAS = ["Mauri", "Fabi", "Beto", "Pame", "Feña"]
-DESTINOS = PERSONAS + ["Venta"]
+DESTINOS = PERSONAS + ["Todos", "Venta"]
 
 MATERIALES_FILAMENTO = [
     "PLA", "PLA+", "PETG", "TPU", "ABS", "ASA", "PC", "PA", "PVA", "OTRO"
@@ -583,14 +583,14 @@ def actualizar_impresion(
     )
 
 
-def validar_pago_venta(registro_id, precio):
+def cambiar_pago_venta(registro_id, precio, pagado):
     respuesta = (
         conectar_db().table("impresiones")
-        .update({"pago_validado": True})
+        .update({"pago_validado": not pagado})
         .eq("id", int(registro_id))
         .eq("persona", "Venta")
         .eq("precio_venta", float(precio))
-        .eq("pago_validado", False)
+        .eq("pago_validado", pagado)
         .execute()
     )
     return bool(respuesta.data)
@@ -1033,7 +1033,7 @@ def _dataframe_supabase(tabla, columnas):
 
 
 def cargar_impresiones():
-    return _dataframe_supabase(
+    impresiones = _dataframe_supabase(
         "impresiones",
         [
             "id", "fecha", "persona", "link", "modelo", "perfil",
@@ -1042,6 +1042,10 @@ def cargar_impresiones():
             "precio_venta", "ganancia", "pago_validado"
         ]
     )
+    precios = pd.to_numeric(impresiones["precio_venta"], errors="coerce").fillna(0)
+    costos = pd.to_numeric(impresiones["costo_total"], errors="coerce").fillna(0)
+    impresiones["ganancia"] = (precios - costos).mask(impresiones["persona"].eq("Todos"), 0)
+    return impresiones
 
 
 def cargar_pagos():
@@ -1139,6 +1143,13 @@ def efectos_gastos_por_persona(gastos_df):
             efectos[pagado_por]["adelanto"] += monto
 
     return efectos
+
+
+def consumo_por_socio(impresiones, persona):
+    costos = pd.to_numeric(impresiones["costo_total"], errors="coerce").fillna(0)
+    personal = costos[impresiones["persona"].eq(persona)].sum()
+    comun = costos[impresiones["persona"].eq("Todos")].sum()
+    return personal + comun / len(PERSONAS)
 
 
 def total_ventas_cobradas(impresiones):
@@ -1383,7 +1394,7 @@ if pagina_activa == "➕ Nueva impresión":
     if "destino" not in st.session_state:
         st.session_state["destino"] = None
 
-    columnas_personas = st.columns(6)
+    columnas_personas = st.columns(len(DESTINOS))
     precio_venta = 0
 
     for columna, nombre in zip(columnas_personas, DESTINOS):
@@ -1428,8 +1439,6 @@ if pagina_activa == "➕ Nueva impresión":
 
                 st.session_state["resultado"] = resultado
                 st.session_state["link_calculado"] = link
-                st.session_state["destino_calculado"] = destino
-                st.session_state["precio_venta_calculado"] = precio_venta
 
                 plan = []
                 for filamento in resultado["filamentos"]:
@@ -1461,8 +1470,8 @@ if pagina_activa == "➕ Nueva impresión":
 
     if "resultado" in st.session_state:
         resultado = st.session_state["resultado"]
-        destino_actual = st.session_state["destino_calculado"]
-        precio_venta_actual = st.session_state["precio_venta_calculado"]
+        destino_actual = destino
+        precio_venta_actual = precio_venta
 
         st.divider()
         st.subheader(resultado["modelo"])
@@ -1896,10 +1905,10 @@ if pagina_activa == "➕ Nueva impresión":
                         formatear_clp(costo_purga)
                     )
 
-            ganancia = 0
-            if destino_actual == "Venta":
-                ganancia = precio_venta_actual - costo_total
-                st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
+            ganancia = 0 if destino_actual == "Todos" else precio_venta_actual - costo_total
+            if destino_actual == "Todos":
+                st.caption(f"Costo compartido entre los cinco: {formatear_clp(costo_total / len(PERSONAS))} por persona (aprox.).")
+            st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
 
             st.divider()
             fecha_impresion = st.date_input(
@@ -2165,13 +2174,7 @@ if pagina_activa == "📊 Resumen":
     a_favor_total = 0
 
     for persona in PERSONAS:
-        consumo_personal = (
-            impresiones[
-                impresiones["persona"] == persona
-            ]["costo_total"].sum()
-            if not impresiones.empty
-            else 0
-        )
+        consumo_personal = consumo_por_socio(impresiones, persona)
 
         pago_personal = (
             pagos[
@@ -2368,13 +2371,7 @@ if pagina_activa == "📊 Resumen":
     resumen = []
 
     for persona in PERSONAS:
-        consumido_periodo = (
-            impresiones_periodo[
-                impresiones_periodo["persona"] == persona
-            ]["costo_total"].sum()
-            if not impresiones_periodo.empty
-            else 0
-        )
+        consumido_periodo = consumo_por_socio(impresiones_periodo, persona)
 
         pagado_periodo = (
             pagos_periodo[
@@ -2401,13 +2398,7 @@ if pagina_activa == "📊 Resumen":
             - adelanto_periodo
         )
 
-        consumido_total = (
-            impresiones[
-                impresiones["persona"] == persona
-            ]["costo_total"].sum()
-            if not impresiones.empty
-            else 0
-        )
+        consumido_total = consumo_por_socio(impresiones, persona)
 
         pagado_total = (
             pagos[
@@ -2453,7 +2444,7 @@ if pagina_activa == "📊 Resumen":
     st.write("### 👥 Cuenta de cada uno")
     st.caption(
         "El período muestra impresiones, gastos repartidos, "
-        "pagos y adelantos. El saldo total considera todo el historial."
+        "pagos y adelantos. El consumo incluye un quinto de las impresiones para Todos. El saldo total considera todo el historial."
     )
 
     columnas = st.columns(len(PERSONAS))
@@ -3079,11 +3070,11 @@ if pagina_activa == "📋 Historial":
         historial_activo = HISTORIALES[0]
 
     tablas = dict(zip(HISTORIALES, (impresiones, pagos, gastos)))
-    extras = {"🖨️ Impresiones": "Venta", "💳 Pagos": FONDO, "💸 Gastos": "Caja común"}
+    extras = {"🖨️ Impresiones": ["Todos", "Venta"], "💳 Pagos": [FONDO], "💸 Gastos": ["Caja común"]}
     filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
     persona_filtro = filtro_persona.selectbox(
-        "Persona", [None, *PERSONAS, extras[historial_activo]],
-        format_func=lambda valor: valor or "Todas", key=f"persona_filtro_{historial_activo}",
+        "Persona", [None, *PERSONAS, *extras[historial_activo]],
+        format_func=lambda valor: valor or "Sin filtro", key=f"persona_filtro_{historial_activo}",
     )
     desde = filtro_desde.date_input("Desde", value=None, format="DD/MM/YYYY", key="historial_desde")
     hasta = filtro_hasta.date_input("Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta")
@@ -3176,25 +3167,27 @@ if pagina_activa == "📋 Historial":
                         celda.text(str(valor))
 
                     pago = celdas[-1]
-                    if fila["Pago"] != "Pendiente":
-                        pago.text("✓ Pagado" if fila["Pago"] == "Validado" else "—")
+                    if fila["Pago"] == "—":
+                        pago.text("—")
                         continue
 
                     id_venta = int(fila["ID"])
                     precio = visibles.at[indice, "precio_venta"]
+                    pagado = fila["Pago"] == "Validado"
                     if pago.button(
-                        "Validar pago",
-                        key=f"validar_venta_{id_venta}_{precio}",
-                        help=f"Confirmar el cobro de {fila['Precio venta']} por {fila['Modelo']}",
+                        "✓ Pagado · Desmarcar" if pagado else "Validar pago",
+                        key=f"pago_venta_{id_venta}_{precio}_{pagado}",
+                        help=f"{'Desmarcar' if pagado else 'Confirmar'} el cobro de {fila['Precio venta']} por {fila['Modelo']}",
                         use_container_width=True,
                     ):
                         try:
-                            validado = validar_pago_venta(id_venta, precio)
+                            actualizado = cambiar_pago_venta(id_venta, precio, pagado)
                         except Exception:
                             st.error("No se pudo confirmar el pago. Actualiza el historial antes de reintentar.")
                         else:
-                            if validado:
-                                st.session_state["mensaje"] = f"Pago de {fila['Precio venta']} validado."
+                            if actualizado:
+                                estado = "desmarcado" if pagado else "validado"
+                                st.session_state["mensaje"] = f"Pago de {fila['Precio venta']} {estado}."
                             else:
                                 st.session_state["mensaje"] = "La venta ya cambió. Revisa su estado en el historial."
                             st.rerun()
@@ -3306,29 +3299,19 @@ if pagina_activa == "📋 Historial":
                     editar_costo_texto
                 )
 
-                editar_precio_venta_texto = st.text_input(
-                    "Precio venta ($)",
-                    value=formatear_clp(
-                        registro["precio_venta"]
-                    ),
-                    key=f"editar_imp_venta_{id_impresion}"
-                )
-                editar_precio_venta = parsear_clp(
-                    editar_precio_venta_texto
-                )
-
-                editar_ganancia = (
-                    editar_precio_venta - editar_costo
-                    if editar_persona == "Venta"
-                    else 0
-                )
-
-                st.text_input(
-                    "Ganancia ($)",
-                    value=formatear_clp(editar_ganancia),
-                    disabled=True,
-                    key=f"editar_imp_ganancia_mostrada_{id_impresion}"
-                )
+                if editar_persona == "Todos":
+                    editar_precio_venta = 0
+                    editar_ganancia = 0
+                    st.caption(f"Costo compartido: {formatear_clp(editar_costo / len(PERSONAS))} por persona (aprox.).")
+                else:
+                    editar_precio_venta_texto = st.text_input(
+                        "Precio venta ($)", value=formatear_clp(registro["precio_venta"]),
+                        key=f"editar_imp_venta_{id_impresion}",
+                        help="Si acordaron otro precio final, ingrésalo aquí, guarda y valida el pago en la fila de la venta.",
+                    )
+                    editar_precio_venta = parsear_clp(editar_precio_venta_texto)
+                    editar_ganancia = editar_precio_venta - editar_costo
+                st.metric("Ganancia (precio de venta menos costo)", formatear_clp(editar_ganancia))
 
             guardar_col, eliminar_col = st.columns(2)
 
