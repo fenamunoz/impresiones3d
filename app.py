@@ -2894,28 +2894,31 @@ if pagina_activa == "📊 Resumen":
     if ventas_periodo.empty:
         st.info("No hay ventas en el período seleccionado.")
     else:
-        cobrado = total_ventas_cobradas(ventas_periodo)
-        st.caption(
-            f"Cobrado: {formatear_clp(cobrado)} · "
-            f"Pendiente de cobro: {formatear_clp(total_ventas - cobrado)}"
-        )
-        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
-        detalle["Pago"] = detalle["pago_validado"].eq(True).map(
-            {True: "Cobrado", False: "Pendiente"}
-        )
-        st.dataframe(
-            detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
-            column_config={
-                "id": "ID",
-                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
-                "modelo": "Modelo",
-                "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
-                "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
-                "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
-            },
-            hide_index=True,
-            use_container_width=True,
-        )
+        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False)
+        pagadas = detalle["pago_validado"].eq(True).fillna(False)
+        for titulo, grupo in (
+            ("Pendientes de cobro", detalle.loc[~pagadas]),
+            ("Cobradas", detalle.loc[pagadas]),
+        ):
+            cantidad = len(grupo)
+            subtotal = formatear_clp(grupo["precio_venta"].sum())
+            st.markdown(f"##### {titulo} · {cantidad} {'venta' if cantidad == 1 else 'ventas'} · {subtotal}")
+            if grupo.empty:
+                st.caption("Sin ventas en este grupo para el período seleccionado.")
+                continue
+            st.dataframe(
+                grupo[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia"]],
+                column_config={
+                    "id": "ID",
+                    "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+                    "modelo": "Modelo",
+                    "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
+                    "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
+                    "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
+                },
+                hide_index=True,
+                use_container_width=True,
+            )
 
 
 # =========================================================
