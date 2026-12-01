@@ -3164,40 +3164,42 @@ if pagina_activa == "📋 Historial":
                 "Pago"
             ]
 
-            st.dataframe(
-                tabla_impresiones,
-                use_container_width=True,
-                hide_index=True
-            )
+            anchos = [0.45, 1, 0.85, 2.7, 1.55, 0.65, 0.95, 1, 1, 1.4]
+            with st.container(border=True):
+                encabezados = st.columns(anchos, gap="small")
+                for columna, nombre in zip(encabezados, tabla_impresiones.columns):
+                    columna.markdown(f"**{nombre}**")
 
-            st.divider()
-            pendientes = visibles.loc[ventas & ~validadas].set_index("id")
-            if not pendientes.empty:
-                st.write("### Validar pago de una venta")
-                etiquetas = {
-                    id_venta: f"#{id_venta} · {v.fecha:%d/%m/%Y} · {v.modelo} · {formatear_clp(v.precio_venta)}"
-                    for id_venta, v in pendientes.iterrows()
-                }
-                seleccion = st.selectbox(
-                    "Venta pendiente", list(etiquetas), index=None,
-                    placeholder="Selecciona la venta que te pagaron",
-                    format_func=etiquetas.get, key="venta_pendiente",
-                )
-                if seleccion is not None:
-                    precio = pendientes.at[seleccion, "precio_venta"]
-                    if st.button(f"Validar pago de {formatear_clp(precio)}",
-                                 key=f"validar_venta_{seleccion}_{precio}"):
+                for indice, fila in tabla_impresiones.iterrows():
+                    celdas = st.columns(anchos, gap="small", vertical_alignment="center")
+                    for celda, valor in zip(celdas[:-1], fila.iloc[:-1]):
+                        celda.text(str(valor))
+
+                    pago = celdas[-1]
+                    if fila["Pago"] != "Pendiente":
+                        pago.text("✓ Pagado" if fila["Pago"] == "Validado" else "—")
+                        continue
+
+                    id_venta = int(fila["ID"])
+                    precio = visibles.at[indice, "precio_venta"]
+                    if pago.button(
+                        "Validar pago",
+                        key=f"validar_venta_{id_venta}_{precio}",
+                        help=f"Confirmar el cobro de {fila['Precio venta']} por {fila['Modelo']}",
+                        use_container_width=True,
+                    ):
                         try:
-                            validado = validar_pago_venta(seleccion, precio)
+                            validado = validar_pago_venta(id_venta, precio)
                         except Exception:
                             st.error("No se pudo confirmar el pago. Actualiza el historial antes de reintentar.")
                         else:
                             if validado:
-                                st.session_state["mensaje"] = "Pago validado. El monto ya está en el fondo común."
+                                st.session_state["mensaje"] = f"Pago de {fila['Precio venta']} validado."
                             else:
                                 st.session_state["mensaje"] = "La venta ya cambió. Revisa su estado en el historial."
                             st.rerun()
-                st.divider()
+
+            st.divider()
             st.write("### ✏️ Editar impresión")
 
             opciones_impresiones = {}
