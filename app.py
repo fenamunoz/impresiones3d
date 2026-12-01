@@ -583,6 +583,19 @@ def actualizar_impresion(
     )
 
 
+def validar_pago_venta(registro_id, precio):
+    respuesta = (
+        conectar_db().table("impresiones")
+        .update({"pago_validado": True})
+        .eq("id", int(registro_id))
+        .eq("persona", "Venta")
+        .eq("precio_venta", float(precio))
+        .eq("pago_validado", False)
+        .execute()
+    )
+    return bool(respuesta.data)
+
+
 def eliminar_impresion(registro_id):
     (
         conectar_db()
@@ -616,6 +629,17 @@ def cargar_inventario():
     if not df.empty:
         df["fecha_compra"] = pd.to_datetime(df["fecha_compra"])
     return df
+
+
+def precio_promedio_compras(inventario, hasta):
+    if inventario.empty:
+        return None
+    precios = pd.to_numeric(inventario["precio_total"], errors="coerce")
+    gramos = pd.to_numeric(inventario["gramos_iniciales"], errors="coerce")
+    compras = precios.gt(0) & gramos.gt(0) & inventario["fecha_compra"].dt.date.le(hasta)
+    if not compras.any():
+        return None
+    return precios[compras].sum() * 1000 / gramos[compras].sum()
 
 
 def cargar_movimientos_inventario(limite=300):
@@ -1015,7 +1039,7 @@ def cargar_impresiones():
             "id", "fecha", "persona", "link", "modelo", "perfil",
             "horas", "gramos", "materiales", "costo_material",
             "costo_electricidad", "costo_depreciacion", "costo_total",
-            "precio_venta", "ganancia"
+            "precio_venta", "ganancia", "pago_validado"
         ]
     )
 
@@ -1060,6 +1084,29 @@ def personas_reparto_gasto(fila):
     return [p for p in personas if p in PERSONAS]
 
 
+def filtrar_historial(datos, tipo, persona, desde, hasta):
+    if datos.empty:
+        return datos
+    incluir = pd.Series(True, index=datos.index)
+    if desde or hasta:
+        fechas = datos["fecha"].dt.date
+        if desde:
+            incluir &= fechas >= desde
+        if hasta:
+            incluir &= fechas <= hasta
+    if persona:
+        if tipo == "💸 Gastos":
+            incluir &= datos["pagado_por"].eq(persona) | datos.apply(
+                lambda fila: persona in personas_reparto_gasto(fila), axis=1
+            )
+        else:
+            coincide = datos["persona"].eq(persona)
+            if tipo == "💳 Pagos":
+                coincide |= datos["destinatario"].eq(persona)
+            incluir &= coincide
+    return datos.loc[incluir]
+
+
 def efectos_gastos_por_persona(gastos_df):
     """
     Devuelve para cada persona:
@@ -1094,6 +1141,11 @@ def efectos_gastos_por_persona(gastos_df):
     return efectos
 
 
+def total_ventas_cobradas(impresiones):
+    cobradas = impresiones["persona"].eq("Venta") & impresiones["pago_validado"].eq(True)
+    return impresiones.loc[cobradas, "precio_venta"].sum()
+
+
 def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None):
     if impresiones_df is None:
         impresiones_df = cargar_impresiones()
@@ -1104,13 +1156,7 @@ def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None):
 
     pagos_totales = pagos_df.loc[pagos_df["destinatario"] == FONDO, "monto"].sum()
 
-    ventas_totales = (
-        impresiones_df[
-            impresiones_df["persona"] == "Venta"
-        ]["precio_venta"].sum()
-        if not impresiones_df.empty
-        else 0
-    )
+    ventas_totales = total_ventas_cobradas(impresiones_df)
 
     egresos_caja = (
         gastos_df[
@@ -1214,6 +1260,21 @@ with st.sidebar:
         key="cfg_filamento"
     )
     precio_filamento_kg = parsear_clp(texto_filamento)
+
+    try:
+        inventario_referencia = cargar_inventario()
+    except Exception:
+        inventario_referencia = None
+        st.caption("Promedio de compras no disponible en este momento.")
+    else:
+        promedio = precio_promedio_compras(inventario_referencia, date.today())
+        if promedio is None:
+            st.caption("Promedio de compras: sin compras con precio registrado.")
+        else:
+            st.caption(
+                f"Promedio de compras: **{formatear_clp(promedio)}/kg**",
+                help="Total pagado dividido por los kilos comprados hasta hoy. Incluye rollos agotados y omite compras sin precio.",
+            )
 
     texto_impresora = st.text_input(
         "Valor impresora",
@@ -1410,7 +1471,7 @@ if pagina_activa == "➕ Nueva impresión":
 
         horas_iniciales, minutos_iniciales = separar_duracion(resultado["horas"])
 
-        inventario_actual = cargar_inventario()
+        inventario_actual = inventario_referencia if inventario_referencia is not None else cargar_inventario()
         plan_df = st.session_state.get("materiales_plan", pd.DataFrame()).copy()
 
         # Conservamos siempre la referencia original de MakerWorld para que,
@@ -1540,7 +1601,15 @@ if pagina_activa == "➕ Nueva impresión":
                     label_visibility="collapsed"
                 )
 
-            tiempo_editado = horas_editadas + minutos_editados / 60
+            tiempo_base = horas_editadas + minutos_editados / 60
+            rapido = st.toggle(
+                "⚡ Velocidad ridículamente rápido",
+                key=f"velocidad_rapida_{st.session_state['link_calculado']}",
+                help="Estimación al 166 % de velocidad. Puedes ajustar el tiempo base en horas y minutos.",
+            )
+            tiempo_editado = tiempo_base / 1.66 if rapido else tiempo_base
+            if rapido:
+                st.caption(f"Tiempo estimado para el registro y los costos: {formatear_duracion(tiempo_editado)}")
 
             with col_colores:
                 st.caption("🧵 Colores / filamentos")
@@ -1907,7 +1976,7 @@ if pagina_activa == "🧵 Inventario":
         "el consumo real (modelo + purga) desde los lotes más antiguos."
     )
 
-    inventario = cargar_inventario()
+    inventario = inventario_referencia if inventario_referencia is not None else cargar_inventario()
 
     total_disponible = (
         inventario["gramos_disponibles"].fillna(0).sum()
@@ -2083,19 +2152,7 @@ if pagina_activa == "📊 Resumen":
     # CAJA ACUMULADA
     # -----------------------------------------------------
 
-    ventas_df = (
-        impresiones[
-            impresiones["persona"] == "Venta"
-        ]
-        if not impresiones.empty
-        else pd.DataFrame()
-    )
-
-    ingresos_ventas_totales = (
-        ventas_df["precio_venta"].sum()
-        if not ventas_df.empty
-        else 0
-    )
+    ingresos_ventas_totales = total_ventas_cobradas(impresiones)
 
     saldo_caja = calcular_saldo_caja(impresiones, pagos, gastos)
 
@@ -2175,7 +2232,7 @@ if pagina_activa == "📊 Resumen":
 
     with caja4:
         st.metric(
-            "🛍️ Ventas acumuladas",
+            "🛍️ Ventas cobradas",
             formatear_clp(ingresos_ventas_totales)
         )
 
@@ -2186,7 +2243,7 @@ if pagina_activa == "📊 Resumen":
         )
 
     st.caption(
-        "Saldo en caja = pagos al fondo + ventas - gastos "
+        "Saldo en caja = pagos al fondo + ventas cobradas - gastos "
         "pagados directamente desde la caja común."
     )
 
@@ -2199,10 +2256,10 @@ if pagina_activa == "📊 Resumen":
     periodo = st.selectbox(
         "Periodo",
         [
+            "Todo",
             "Este mes",
             "Mes pasado",
             "Últimos 30 días",
-            "Todo",
             "Personalizado"
         ]
     )
@@ -2650,7 +2707,7 @@ if pagina_activa == "📊 Resumen":
 
     with v2:
         st.metric(
-            "Ingresos",
+            "Monto vendido",
             formatear_clp(total_ventas)
         )
 
@@ -2664,6 +2721,33 @@ if pagina_activa == "📊 Resumen":
         st.metric(
             "Ganancia",
             formatear_clp(ganancia_ventas)
+        )
+
+    st.write("#### Detalle de ventas")
+    if ventas_periodo.empty:
+        st.info("No hay ventas en el período seleccionado.")
+    else:
+        cobrado = total_ventas_cobradas(ventas_periodo)
+        st.caption(
+            f"Cobrado: {formatear_clp(cobrado)} · "
+            f"Pendiente de cobro: {formatear_clp(total_ventas - cobrado)}"
+        )
+        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
+        detalle["Pago"] = detalle["pago_validado"].eq(True).map(
+            {True: "Cobrado", False: "Pendiente"}
+        )
+        st.dataframe(
+            detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
+            column_config={
+                "id": "ID",
+                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+                "modelo": "Modelo",
+                "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
+                "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
+                "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
+            },
+            hide_index=True,
+            use_container_width=True,
         )
 
 
@@ -2994,18 +3078,35 @@ if pagina_activa == "📋 Historial":
     if historial_activo is None:
         historial_activo = HISTORIALES[0]
 
+    tablas = dict(zip(HISTORIALES, (impresiones, pagos, gastos)))
+    extras = {"🖨️ Impresiones": "Venta", "💳 Pagos": FONDO, "💸 Gastos": "Caja común"}
+    filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
+    persona_filtro = filtro_persona.selectbox(
+        "Persona", [None, *PERSONAS, extras[historial_activo]],
+        format_func=lambda valor: valor or "Todas", key=f"persona_filtro_{historial_activo}",
+    )
+    desde = filtro_desde.date_input("Desde", value=None, format="DD/MM/YYYY", key="historial_desde")
+    hasta = filtro_hasta.date_input("Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta")
+    if desde and hasta and desde > hasta:
+        st.info("Elige una fecha final igual o posterior a la inicial.")
+        st.stop()
+    visibles = filtrar_historial(tablas[historial_activo], historial_activo, persona_filtro, desde, hasta)
+    if visibles.empty and not tablas[historial_activo].empty:
+        st.info("No hay registros que coincidan con estos filtros.")
+        st.stop()
+
     # -----------------------------------------------------
     # HISTORIAL IMPRESIONES
     # -----------------------------------------------------
 
     if historial_activo == "🖨️ Impresiones":
-        if impresiones.empty:
+        if visibles.empty:
             st.info(
                 "Todavía no hay impresiones guardadas."
             )
 
         else:
-            tabla_impresiones = impresiones[
+            tabla_impresiones = visibles[
                 [
                     "id",
                     "fecha",
@@ -3044,6 +3145,12 @@ if pagina_activa == "📋 Historial":
                 .apply(formatear_clp)
             )
 
+            ventas = visibles["persona"].eq("Venta")
+            validadas = visibles["pago_validado"].eq(True)
+            tabla_impresiones["pago"] = "—"
+            tabla_impresiones.loc[ventas, "pago"] = "Pendiente"
+            tabla_impresiones.loc[ventas & validadas, "pago"] = "Validado"
+
             tabla_impresiones.columns = [
                 "ID",
                 "Fecha",
@@ -3053,7 +3160,8 @@ if pagina_activa == "📋 Historial":
                 "Gramos",
                 "Costo",
                 "Precio venta",
-                "Ganancia"
+                "Ganancia",
+                "Pago"
             ]
 
             st.dataframe(
@@ -3063,11 +3171,38 @@ if pagina_activa == "📋 Historial":
             )
 
             st.divider()
+            pendientes = visibles.loc[ventas & ~validadas].set_index("id")
+            if not pendientes.empty:
+                st.write("### Validar pago de una venta")
+                etiquetas = {
+                    id_venta: f"#{id_venta} · {v.fecha:%d/%m/%Y} · {v.modelo} · {formatear_clp(v.precio_venta)}"
+                    for id_venta, v in pendientes.iterrows()
+                }
+                seleccion = st.selectbox(
+                    "Venta pendiente", list(etiquetas), index=None,
+                    placeholder="Selecciona la venta que te pagaron",
+                    format_func=etiquetas.get, key="venta_pendiente",
+                )
+                if seleccion is not None:
+                    precio = pendientes.at[seleccion, "precio_venta"]
+                    if st.button(f"Validar pago de {formatear_clp(precio)}",
+                                 key=f"validar_venta_{seleccion}_{precio}"):
+                        try:
+                            validado = validar_pago_venta(seleccion, precio)
+                        except Exception:
+                            st.error("No se pudo confirmar el pago. Actualiza el historial antes de reintentar.")
+                        else:
+                            if validado:
+                                st.session_state["mensaje"] = "Pago validado. El monto ya está en el fondo común."
+                            else:
+                                st.session_state["mensaje"] = "La venta ya cambió. Revisa su estado en el historial."
+                            st.rerun()
+                st.divider()
             st.write("### ✏️ Editar impresión")
 
             opciones_impresiones = {}
 
-            for _, fila in impresiones.iterrows():
+            for _, fila in visibles.iterrows():
                 texto = (
                     f"ID {fila['id']} | "
                     f"{fila['persona']} | "
@@ -3087,8 +3222,8 @@ if pagina_activa == "📋 Historial":
                 seleccion_impresion
             ]
 
-            registro = impresiones[
-                impresiones["id"] == id_impresion
+            registro = visibles[
+                visibles["id"] == id_impresion
             ].iloc[0]
 
             e1, e2 = st.columns(2)
@@ -3098,7 +3233,7 @@ if pagina_activa == "📋 Historial":
                     "Fecha",
                     value=registro["fecha"].date(),
                     format="DD/MM/YYYY",
-                    key="editar_imp_fecha"
+                    key=f"editar_imp_fecha_{id_impresion}"
                 )
 
                 editar_persona = st.selectbox(
@@ -3107,13 +3242,13 @@ if pagina_activa == "📋 Historial":
                     index=DESTINOS.index(
                         registro["persona"]
                     ),
-                    key="editar_imp_persona"
+                    key=f"editar_imp_persona_{id_impresion}"
                 )
 
                 editar_modelo = st.text_input(
                     "Modelo",
                     value=str(registro["modelo"]),
-                    key="editar_imp_modelo"
+                    key=f"editar_imp_modelo_{id_impresion}"
                 )
 
                 horas_actuales, minutos_actuales = separar_duracion(
@@ -3128,7 +3263,7 @@ if pagina_activa == "📋 Historial":
                         min_value=0,
                         value=horas_actuales,
                         step=1,
-                        key="editar_imp_horas"
+                        key=f"editar_imp_horas_{id_impresion}"
                     )
 
                 with editar_tiempo_minutos_col:
@@ -3138,7 +3273,7 @@ if pagina_activa == "📋 Historial":
                         max_value=59,
                         value=minutos_actuales,
                         step=1,
-                        key="editar_imp_minutos"
+                        key=f"editar_imp_minutos_{id_impresion}"
                     )
 
                 editar_horas = editar_horas_enteras + editar_minutos / 60
@@ -3163,7 +3298,7 @@ if pagina_activa == "📋 Historial":
                     value=formatear_clp(
                         registro["costo_total"]
                     ),
-                    key="editar_imp_costo"
+                    key=f"editar_imp_costo_{id_impresion}"
                 )
                 editar_costo = parsear_clp(
                     editar_costo_texto
@@ -3174,7 +3309,7 @@ if pagina_activa == "📋 Historial":
                     value=formatear_clp(
                         registro["precio_venta"]
                     ),
-                    key="editar_imp_venta"
+                    key=f"editar_imp_venta_{id_impresion}"
                 )
                 editar_precio_venta = parsear_clp(
                     editar_precio_venta_texto
@@ -3277,13 +3412,13 @@ if pagina_activa == "📋 Historial":
     # -----------------------------------------------------
 
     if historial_activo == "💳 Pagos":
-        if pagos.empty:
+        if visibles.empty:
             st.info(
                 "Todavía no hay pagos registrados."
             )
 
         else:
-            tabla_pagos = pagos[
+            tabla_pagos = visibles[
                 [
                     "id",
                     "fecha",
@@ -3324,7 +3459,7 @@ if pagina_activa == "📋 Historial":
 
             opciones_pagos = {}
 
-            for _, fila in pagos.iterrows():
+            for _, fila in visibles.iterrows():
                 texto = (
                     f"ID {fila['id']} | "
                     f"{fila['persona']} | "
@@ -3345,8 +3480,8 @@ if pagina_activa == "📋 Historial":
                 seleccion_pago
             ]
 
-            registro_pago = pagos[
-                pagos["id"] == id_pago
+            registro_pago = visibles[
+                visibles["id"] == id_pago
             ].iloc[0]
 
             p1, p2 = st.columns(2)
@@ -3479,13 +3614,13 @@ if pagina_activa == "📋 Historial":
     # -----------------------------------------------------
 
     if historial_activo == "💸 Gastos":
-        if gastos.empty:
+        if visibles.empty:
             st.info(
                 "Todavía no hay gastos registrados."
             )
 
         else:
-            tabla_gastos = gastos[
+            tabla_gastos = visibles[
                 [
                     "id",
                     "fecha",
@@ -3530,7 +3665,7 @@ if pagina_activa == "📋 Historial":
 
             opciones_gastos = {}
 
-            for _, fila in gastos.iterrows():
+            for _, fila in visibles.iterrows():
                 texto = (
                     f"ID {fila['id']} | "
                     f"{fila['concepto']} | "
@@ -3551,8 +3686,8 @@ if pagina_activa == "📋 Historial":
                 seleccion_gasto
             ]
 
-            registro_gasto = gastos[
-                gastos["id"] == id_gasto
+            registro_gasto = visibles[
+                visibles["id"] == id_gasto
             ].iloc[0]
 
             try:
