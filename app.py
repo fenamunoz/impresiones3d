@@ -1,8 +1,11 @@
+import base64
 import re
 import json
 from supabase import create_client, Client
 from io import BytesIO
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
@@ -316,20 +319,59 @@ def nombre_color(codigo):
     return mejor_nombre
 
 
-def emoji_color(nombre):
-    return {
-        "NEGRO": "⬛",
-        "BLANCO": "⬜",
-        "ROJO": "🟥",
-        "NARANJO": "🟧",
-        "AMARILLO": "🟨",
-        "VERDE": "🟩",
-        "AZUL": "🟦",
-        "CELESTE": "🟦",
-        "MORADO": "🟪",
-        "VIOLETA": "🟪",
-        "CAFÉ": "🟫",
-    }.get(nombre, "◼️")
+GENERICO = "GENÉRICO"
+
+
+def muestra_color(nombre):
+    tonos = {**PALETA, "ROSA": PALETA["ROSADO"], "NARANJA": PALETA["NARANJO"],
+             "PLATEADO": (192, 192, 192), "DORADO": (212, 175, 55),
+             "TURQUESA": (64, 224, 208), "FUCSIA": (255, 0, 160)}
+    palabras = str(nombre).upper().split()
+    rgb = next((tonos[p] for p in palabras if p in tonos), None)
+    relleno = "none" if rgb is None else "#%02x%02x%02x" % rgb
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+           f'<rect x="1" y="1" width="14" height="14" rx="2" '
+           f'stroke="#909090" fill="{relleno}"/></svg>')
+    imagen = base64.b64encode(svg.encode()).decode()
+    return f"![Muestra](data:image/svg+xml;base64,{imagen})"
+
+
+def etiqueta_color(nombre):
+    return f"{muestra_color(nombre)} {nombre}"
+
+
+def stock_por_color(inventario):
+    if inventario.empty:
+        return {}
+    return inventario.groupby(["material", "color"])["gramos_disponibles"].sum().to_dict()
+
+
+def elegir_filamento(stock, clave, material="", color=""):
+    tipos = sorted({m for m, c in stock}) + [GENERICO]
+    material = st.selectbox("Material", tipos, index=tipos.index(material) if material in tipos else None,
+                            placeholder="Elegir material", key=f"{clave}_tipo")
+    if not material:
+        return "", ""
+    if material == GENERICO:
+        colores = sorted(set(PALETA) | {c for m, c in stock} | ({color} if color else set()))
+        opciones = colores + ["Escribir otro color…"]
+    else:
+        opciones = sorted(c for (m, c), g in stock.items() if m == material and g > 0)
+    if not opciones:
+        st.caption("Material agotado. Puedes elegir Genérico para registrar el consumo.")
+        return material, ""
+
+    def etiqueta(c):
+        if material == GENERICO:
+            return etiqueta_color(c) if c in colores else c
+        return f"{etiqueta_color(c)} · {stock[material, c]:,.0f} g".replace(",", ".")
+
+    elegido = st.radio("Color", opciones, format_func=etiqueta, horizontal=True,
+                       index=opciones.index(color) if color in opciones else None,
+                       key=f"{clave}_{material}_color")
+    if elegido == "Escribir otro color…":
+        elegido = st.text_input("Nombre del color", key=f"{clave}_nuevo").strip().upper()
+    return material, elegido or ""
 
 
 # =========================================================
@@ -525,7 +567,8 @@ def guardar_impresion(
     costo_depreciacion,
     costo_total,
     precio_venta,
-    ganancia
+    ganancia,
+    producto_activo=None, unidades=1, necesidades=None
 ):
     fila = {
         "fecha": fecha,
@@ -543,6 +586,13 @@ def guardar_impresion(
         "precio_venta": _a_float(precio_venta),
         "ganancia": _a_float(ganancia)
     }
+
+    if producto_activo:
+        consumos = [dict(material=m, color=c, gramos=g) for (m,c),g in (necesidades or {}).items()]
+        respuesta = db_pedidos().rpc("imprimir_producto_pedido", dict(
+            p_solicitud=producto_activo["solicitud"], p_producto=producto_activo["id"],
+            p_unidades=unidades, p_fila=fila, p_consumos=consumos)).execute()
+        return int(respuesta.data)
 
     respuesta = conectar_db().table("impresiones").insert(fila).execute()
 
@@ -995,20 +1045,6 @@ def eliminar_gasto(registro_id):
     )
 
 
-@st.dialog("¿Eliminar este gasto?")
-def confirmar_borrado_gasto(id_gasto, concepto, monto):
-    st.write(f"ID {id_gasto} · {concepto} · {formatear_clp(monto)}")
-    st.caption("Esta acción no se puede deshacer.")
-    cancelar, confirmar = st.columns(2)
-    if cancelar.button("Cancelar", use_container_width=True):
-        st.rerun()
-    if confirmar.button("Sí, eliminar", type="primary", use_container_width=True):
-        eliminar_gasto(id_gasto)
-        st.session_state["mensaje"] = "Gasto eliminado 🗑️"
-        st.rerun()
-
-
-
 # =========================================================
 # CARGAR DATOS
 # =========================================================
@@ -1039,7 +1075,7 @@ def cargar_impresiones():
             "id", "fecha", "persona", "link", "modelo", "perfil",
             "horas", "gramos", "materiales", "costo_material",
             "costo_electricidad", "costo_depreciacion", "costo_total",
-            "precio_venta", "ganancia", "pago_validado"
+            "precio_venta", "ganancia", "pago_validado", "producto_pedido_id", "unidades_pedido"
         ]
     )
     precios = pd.to_numeric(impresiones["precio_venta"], errors="coerce").fillna(0)
@@ -1152,12 +1188,209 @@ def consumo_por_socio(impresiones, persona):
     return personal + comun / len(PERSONAS)
 
 
+PAGINA_PEDIDOS = "🛍️ Pedidos y ventas"
+
+
+@st.cache_resource
+def db_pedidos():
+    clave = st.secrets.get("SUPABASE_SERVICE_ROLE_KEY") or st.secrets["SUPABASE_KEY"]
+    publica = clave.startswith("sb_publishable_")
+    if clave.count(".") == 2:
+        try:
+            contenido = clave.split(".")[1]
+            publica = json.loads(base64.urlsafe_b64decode(contenido + "=" * (-len(contenido) % 4))).get("role") == "anon"
+        except (ValueError, UnicodeError):
+            pass
+    if publica:
+        st.error("Para consultar los pedidos, agrega SUPABASE_SERVICE_ROLE_KEY en los Secrets de Streamlit.")
+        st.stop()
+    return create_client(st.secrets["SUPABASE_URL"], clave)
+
+
+def pedidos_guardados(detalle=False):
+    campos = "id,cliente,destino,fecha,fecha_prometida,total,fecha_pago"
+    if detalle:
+        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,impresiones(id,fecha,modelo,unidades_pedido,costo_total),entregas_pedido(fecha,cantidad))"
+    filas = []
+    while True:
+        pagina = db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499).execute().data
+        filas.extend(pagina)
+        if len(pagina) < 500:
+            return filas
+
+
+def ventas_por_pedido(impresiones, pedidos):
+    ventas = impresiones.loc[impresiones["persona"].eq("Venta") & impresiones["producto_pedido_id"].isna()].copy()
+    filas = []
+    for pedido in pedidos:
+        if pedido["destino"] != "Venta":
+            continue
+        costo = sum(float(i["costo_total"] or 0) for p in pedido["productos_pedido"] for i in p["impresiones"])
+        total = pedido["total"]
+        filas.append(dict(id=pedido["id"], fecha=pd.Timestamp(pedido["fecha"]), persona="Venta",
+                          modelo=f"Pedido #{pedido['id']} · {pedido['cliente']}", precio_venta=total,
+                          costo_total=costo, ganancia=None if total is None else total-costo,
+                          pago_validado=bool(pedido["fecha_pago"])))
+    return pd.concat([ventas, pd.DataFrame(filas)], ignore_index=True) if filas else ventas
+
+
+def hoy_chile():
+    return datetime.now(ZoneInfo("America/Santiago")).date()
+
+
+def preparar_producto(pedido, producto, pendientes):
+    st.session_state["producto_activo"] = dict(id=producto["id"], pedido=pedido["id"], cliente=pedido["cliente"],
+        nombre=producto["nombre"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
+    st.session_state["pagina_activa"] = "➕ Nueva impresión"
+    st.session_state["destino"] = pedido["destino"]
+    for clave in ("resultado", "materiales_plan", "link_calculado"):
+        st.session_state.pop(clave, None)
+
+
+def salir_del_producto():
+    for clave in ("producto_activo", "resultado", "materiales_plan", "link_calculado"):
+        st.session_state.pop(clave, None)
+    st.session_state["pagina_activa"] = PAGINA_PEDIDOS
+
+
+@st.dialog("Guardar pedido o modelo", width="large")
+def nuevo_pedido():
+    solicitud = st.session_state["borrador_pedido"]
+    tipo = st.radio("Guardar como", ["Venta", "Para mí / el equipo"], horizontal=True)
+    personal = tipo != "Venta"
+    destino = st.selectbox("¿Para quién?", PERSONAS + ["Todos"]) if personal else "Venta"
+    cliente = destino if personal else st.text_input("Nombre del cliente", key=f"cliente_{solicitud}")
+    fecha = None if personal else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
+    total = None if personal else st.number_input("Total acordado del pedido ($, opcional)", min_value=1, value=None, step=100)
+    st.caption("Pega un link o escribe el ID numérico del modelo de MakerWorld por fila. Puedes dejar la cantidad vacía si es una unidad.")
+    productos = st.data_editor(pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")]),
+        num_rows="dynamic", hide_index=True, use_container_width=True, key=f"productos_{solicitud}",
+        column_config={"Cantidad": st.column_config.NumberColumn(min_value=1, step=1)})
+    if st.button("Guardar pedido", type="primary"):
+        filas = []
+        for _, fila in productos.fillna("").iterrows():
+            link, nombre, nota = (str(fila[c]).strip() for c in ("Link", "Producto", "Indicaciones"))
+            if not (link or nombre or nota):
+                continue
+            if re.fullmatch(r"[0-9]+", link):
+                link = f"https://makerworld.com/en/models/{link}"
+            if not re.match(r"^https?://[^/\s]+(?:/[^\s]*)?$", link, re.I):
+                st.error("Cada producto necesita un link completo que empiece con https:// o http://.")
+                return
+            cantidad = fila["Cantidad"] or 1
+            if float(cantidad) != int(cantidad) or cantidad < 1:
+                st.error("La cantidad debe ser un número entero mayor que cero.")
+                return
+            filas.append(dict(link=link, nombre=nombre or f"Producto {len(filas)+1}", indicaciones=nota, cantidad=int(cantidad)))
+        if not cliente.strip() or not filas:
+            st.error("Escribe el nombre del cliente y agrega al menos un link.")
+            return
+        try:
+            resultado = db_pedidos().rpc("crear_pedido_venta", dict(p_solicitud=solicitud, p_cliente=cliente.strip(), p_destino=destino,
+                p_fecha=fecha.isoformat() if fecha else None, p_total=total, p_productos=filas)).execute()
+        except Exception as exc:
+            st.error(f"No se pudo confirmar el pedido. Puedes reintentar. {exc}")
+            return
+        st.session_state["mensaje"] = f"Pedido #{resultado.data} guardado."
+        st.rerun()
+
+
+def mostrar_pedidos():
+    st.subheader(PAGINA_PEDIDOS)
+    if st.button("➕ Guardar pedido o modelo", type="primary"):
+        st.session_state["borrador_pedido"] = str(uuid4())
+        nuevo_pedido()
+    grupo = st.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
+    filtro = st.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
+    encontrados = 0
+    for pedido in pedidos_guardados(detalle=True):
+        personal = pedido["destino"] != "Venta"
+        if (personal and (grupo == "Ventas" or filtro in ("Por entregar", "Por cobrar"))) or (not personal and grupo == "Para mí / el equipo"):
+            continue
+        productos = []
+        for p in sorted(pedido["productos_pedido"], key=lambda p: p["id"]):
+            impresos = sum(i["unidades_pedido"] for i in p["impresiones"])
+            entregados = sum(e["cantidad"] for e in p["entregas_pedido"])
+            if filtro == "Por imprimir" and impresos >= p["cantidad"]:
+                continue
+            if filtro == "Por entregar" and entregados >= impresos:
+                continue
+            productos.append((p, impresos, entregados))
+        if not productos or (filtro == "Por cobrar" and pedido["fecha_pago"]):
+            continue
+        encontrados += 1
+        n = pedido["id"]
+        with st.container(border=True):
+            titulo = "Guardado" if personal else "Pedido"
+            st.subheader(f"{titulo} #{n} · {pedido['cliente']}")
+            if personal:
+                st.caption(f"Guardado el {pedido['fecha']}")
+            else:
+                st.caption(f"Pedido el {pedido['fecha']} · Entrega acordada: {pedido['fecha_prometida'] or 'por definir'}")
+            for p, impresos, entregados in productos:
+                pid = p["id"]
+                st.write(f"**{p['nombre']}** · {p['cantidad']} unidad(es)")
+                if p["indicaciones"]:
+                    st.text(p["indicaciones"])
+                pendientes = p["cantidad"] - impresos
+                disponibles = impresos - entregados
+                estado = f"Pendientes de imprimir: {pendientes} · Impresas: {impresos}"
+                st.caption(estado if personal else f"{estado} · Entregadas: {entregados}")
+                acciones = st.columns(2)
+                acciones[0].link_button("Abrir link ↗", p["link"])
+                if pendientes:
+                    acciones[1].button("Preparar impresión", key=f"preparar_{pid}",
+                        on_click=preparar_producto, args=(pedido,p,pendientes))
+                if disponibles and not personal:
+                    with st.expander(f"Registrar entrega · {p['nombre']}"):
+                        cantidad = st.number_input("Unidades a entregar", min_value=1, max_value=disponibles,
+                                                   value=disponibles, key=f"entrega_{pid}_{entregados}")
+                        fecha = st.date_input("Fecha de entrega", value=hoy_chile(), key=f"fecha_entrega_{pid}")
+                        if st.button("Confirmar entrega", key=f"entregar_{pid}"):
+                            clave = f"operacion_entrega_{pid}_{entregados}"
+                            solicitud = st.session_state.setdefault(clave, str(uuid4()))
+                            db_pedidos().rpc("entregar_producto_pedido", dict(p_solicitud=solicitud,
+                                p_producto=pid,p_unidades=cantidad,p_fecha=fecha.isoformat())).execute()
+                            st.session_state["mensaje"] = "Entrega registrada."
+                            st.rerun()
+                if impresos:
+                    with st.expander(f"Ver impresiones y entregas · {p['nombre']}"):
+                        for i in p["impresiones"]:
+                            st.text(f"{i['fecha']} · Impresión #{i['id']} · {i['modelo']} · {i['unidades_pedido']} u.")
+                        for e in p["entregas_pedido"]:
+                            st.text(f"{e['fecha']} · Entrega · {e['cantidad']} u.")
+            if personal:
+                continue
+            st.divider()
+            if pedido["fecha_pago"]:
+                st.success(f"Pagado · {formatear_clp(pedido['total'])} · {pedido['fecha_pago']}")
+            else:
+                st.write("**Pago pendiente**")
+                total = st.number_input("Total acordado ($)", min_value=1, value=pedido["total"], step=100,
+                                        key=f"precio_pedido_{n}_{pedido['total']}")
+                fecha = st.date_input("Fecha del pago", value=hoy_chile(), key=f"fecha_pago_{n}")
+                a,b = st.columns(2)
+                guardar = a.button("Guardar precio", key=f"cotizar_{n}", disabled=not total or total == pedido["total"])
+                cobrar = b.button("Marcar como pagado", key=f"cobrar_{n}", disabled=not total)
+                if guardar or cobrar:
+                    cambios = {"total": total}
+                    if cobrar:
+                        cambios["fecha_pago"] = fecha.isoformat()
+                    consulta = db_pedidos().table("pedidos_venta").update(cambios).eq("id",n).is_("fecha_pago","null")
+                    consulta = consulta.is_("total","null") if pedido["total"] is None else consulta.eq("total",pedido["total"])
+                    confirmado = consulta.execute().data
+                    st.session_state["mensaje"] = ("Pedido actualizado." if confirmado else "El pedido cambió. Revisa el valor actualizado.")
+                    st.rerun()
+    if not encontrados:
+        st.info("No hay pedidos en esta vista.")
+
+
 def total_ventas_cobradas(impresiones):
     cobradas = impresiones["persona"].eq("Venta") & impresiones["pago_validado"].eq(True)
     return impresiones.loc[cobradas, "precio_venta"].sum()
 
 
-def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None):
+def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None, pedidos=None):
     if impresiones_df is None:
         impresiones_df = cargar_impresiones()
     if pagos_df is None:
@@ -1167,7 +1400,8 @@ def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None):
 
     pagos_totales = pagos_df.loc[pagos_df["destinatario"] == FONDO, "monto"].sum()
 
-    ventas_totales = total_ventas_cobradas(impresiones_df)
+    pedidos = pedidos_guardados() if pedidos is None else pedidos
+    ventas_totales = total_ventas_cobradas(impresiones_df) + sum(p["total"] for p in pedidos if p["fecha_pago"])
 
     egresos_caja = (
         gastos_df[
@@ -1236,8 +1470,20 @@ def crear_excel_historial(impresiones_df, pagos_df, gastos_df):
 
 @st.dialog("✏️ Editar impresión", width="large")
 def editar_impresion_desde_fila(registro):
+    vinculada = pd.notna(registro.get("producto_pedido_id"))
     id_impresion = int(registro["id"])
     st.caption(f"Impresión #{id_impresion} · {registro['persona']} · {registro['modelo']}")
+    detalle = registro.get("materiales")
+    if isinstance(detalle, str):
+        try:
+            detalle = json.loads(detalle)
+        except ValueError:
+            detalle = []
+    if isinstance(detalle, list):
+        for fila in detalle:
+            if isinstance(fila, dict) and fila.get("Material") == GENERICO:
+                gramos = numero_seguro(fila.get("Gramos modelo"))
+                st.caption(f"Genérico · {fila.get('Color', '')} · {gramos:g} g de modelo · sin descuento de stock")
     e1, e2 = st.columns(2)
 
     with e1:
@@ -1254,7 +1500,7 @@ def editar_impresion_desde_fila(registro):
             index=DESTINOS.index(
                 registro["persona"]
             ),
-            key=f"editar_imp_persona_{id_impresion}"
+            disabled=vinculada, key=f"editar_imp_persona_{id_impresion}"
         )
 
         editar_modelo = st.text_input(
@@ -1316,7 +1562,14 @@ def editar_impresion_desde_fila(registro):
             editar_costo_texto
         )
 
-        if editar_persona == "Todos":
+        if vinculada:
+            editar_precio_venta = 0
+            editar_ganancia = 0 if editar_persona == "Todos" else -editar_costo
+            if editar_persona != "Venta":
+                st.caption("Modelo guardado para uso personal o del equipo.")
+            else:
+                st.caption("El precio y el pago se registran en Pedidos y ventas.")
+        elif editar_persona == "Todos":
             editar_precio_venta = 0
             editar_ganancia = 0
             st.caption(f"Costo compartido: {formatear_clp(editar_costo / len(PERSONAS))} por persona (aprox.).")
@@ -1386,8 +1639,15 @@ def editar_impresion_desde_fila(registro):
                     use_container_width=True,
                     key=f"confirmar_eliminar_imp_{id_impresion}"
                 ):
-                    devolver_stock_impresion(id_impresion)
-                    eliminar_impresion(id_impresion)
+                    if vinculada:
+                        try:
+                            db_pedidos().rpc("quitar_impresion_pedido", {"p_impresion": id_impresion}).execute()
+                        except Exception as exc:
+                            st.error(f"No se pudo quitar la impresión. {exc}")
+                            return
+                    else:
+                        devolver_stock_impresion(id_impresion)
+                        eliminar_impresion(id_impresion)
                     st.session_state.pop(
                         "confirmar_eliminar_imp_id",
                         None
@@ -1408,6 +1668,345 @@ def editar_impresion_desde_fila(registro):
                         None
                     )
                     st.rerun(scope="fragment")
+
+
+@st.dialog("✏️ Editar pago", width="large")
+def editar_pago_desde_fila(registro_pago):
+    id_pago = int(registro_pago["id"])
+    st.caption(f"Pago #{id_pago}")
+    p1, p2 = st.columns(2)
+
+    with p1:
+        editar_fecha_pago = st.date_input(
+            "Fecha",
+            value=registro_pago["fecha"].date(),
+            format="DD/MM/YYYY",
+            key=f"editar_pago_fecha_{id_pago}"
+        )
+
+        editar_persona_pago = st.selectbox(
+            "Persona",
+            PERSONAS,
+            index=PERSONAS.index(
+                registro_pago["persona"]
+            ),
+            key=f"editar_pago_persona_{id_pago}"
+        )
+
+        destinos = [FONDO, *PERSONAS]
+        editar_destinatario = st.selectbox(
+            "Recibió", destinos, index=destinos.index(registro_pago["destinatario"]),
+            key=f"editar_destinatario_{id_pago}"
+        )
+
+    with p2:
+        editar_monto_pago_texto = st.text_input(
+            "Monto ($)",
+            value=formatear_clp(
+                registro_pago["monto"]
+            ),
+            key=f"editar_pago_monto_{id_pago}"
+        )
+        editar_monto_pago = parsear_clp(
+            editar_monto_pago_texto
+        )
+
+        nota_actual = (
+            ""
+            if pd.isna(registro_pago["nota"])
+            else str(registro_pago["nota"])
+        )
+
+        editar_nota_pago = st.text_input(
+            "Nota",
+            value=nota_actual,
+            key=f"editar_pago_nota_{id_pago}"
+        )
+
+    pago_guardar_col, pago_eliminar_col = st.columns(2)
+
+    with pago_guardar_col:
+        if st.button(
+            "💾 Guardar cambios del pago",
+            disabled=editar_destinatario == editar_persona_pago or editar_monto_pago <= 0,
+            type="primary",
+            use_container_width=True
+        ):
+            actualizar_pago(
+                id_pago,
+                editar_fecha_pago.isoformat(),
+                editar_persona_pago,
+                editar_monto_pago,
+                editar_nota_pago,
+                editar_destinatario
+            )
+
+            st.session_state["mensaje"] = (
+                "Pago actualizado ✅"
+            )
+
+            st.rerun()
+
+    with pago_eliminar_col:
+        if st.button(
+            "🗑️ Eliminar pago",
+            use_container_width=True,
+            key=f"pedir_eliminar_pago_{id_pago}"
+        ):
+            st.session_state[
+                "confirmar_eliminar_pago_id"
+            ] = id_pago
+
+        if (
+            st.session_state.get(
+                "confirmar_eliminar_pago_id"
+            )
+            == id_pago
+        ):
+            st.warning(
+                "¿Seguro que quieres eliminar este pago? "
+                "Esta acción no se puede deshacer."
+            )
+
+            confirmar_pago_col, cancelar_pago_col = st.columns(2)
+
+            with confirmar_pago_col:
+                if st.button(
+                    "Sí, eliminar",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"confirmar_eliminar_pago_{id_pago}"
+                ):
+                    eliminar_pago(id_pago)
+                    st.session_state.pop(
+                        "confirmar_eliminar_pago_id",
+                        None
+                    )
+                    st.session_state["mensaje"] = (
+                        "Pago eliminado 🗑️"
+                    )
+                    st.rerun()
+
+            with cancelar_pago_col:
+                if st.button(
+                    "Cancelar",
+                    use_container_width=True,
+                    key=f"cancelar_eliminar_pago_{id_pago}"
+                ):
+                    st.session_state.pop(
+                        "confirmar_eliminar_pago_id",
+                        None
+                    )
+                    st.rerun()
+    if st.button("Cerrar sin guardar"):
+        st.rerun()
+
+
+@st.dialog("✏️ Editar gasto", width="large")
+def editar_gasto_desde_fila(registro_gasto):
+    id_gasto = int(registro_gasto["id"])
+    st.caption(f"Gasto #{id_gasto}")
+    try:
+        personas_actuales = json.loads(
+            registro_gasto["personas"] or "[]"
+        )
+    except Exception:
+        personas_actuales = []
+
+    eg1, eg2 = st.columns(2)
+
+    with eg1:
+        editar_fecha_gasto = st.date_input(
+            "Fecha",
+            value=registro_gasto["fecha"].date(),
+            format="DD/MM/YYYY",
+            key=f"editar_gasto_fecha_{id_gasto}"
+        )
+
+        editar_concepto_gasto = st.text_input(
+            "Concepto",
+            value=str(
+                registro_gasto["concepto"]
+            ),
+            key=f"editar_gasto_concepto_{id_gasto}"
+        )
+
+        editar_categoria_gasto = st.selectbox(
+            "Categoría",
+            CATEGORIAS_GASTO,
+            index=(
+                CATEGORIAS_GASTO.index(
+                    registro_gasto["categoria"]
+                )
+                if registro_gasto["categoria"]
+                in CATEGORIAS_GASTO
+                else 0
+            ),
+            key=f"editar_gasto_categoria_{id_gasto}"
+        )
+
+        editar_monto_gasto = st.number_input(
+            "Monto ($)",
+            min_value=0.0,
+            value=numero_seguro(
+                registro_gasto["monto"]
+            ),
+            step=1000.0,
+            key=f"editar_gasto_monto_{id_gasto}"
+        )
+
+    with eg2:
+        opciones_pagador = ["Caja común"] + PERSONAS
+
+        editar_pagado_por = st.selectbox(
+            "Pagado por",
+            opciones_pagador,
+            index=(
+                opciones_pagador.index(
+                    registro_gasto["pagado_por"]
+                )
+                if registro_gasto["pagado_por"]
+                in opciones_pagador
+                else 0
+            ),
+            key=f"editar_gasto_pagador_{id_gasto}"
+        )
+
+        editar_tipo_reparto = st.selectbox(
+            "Reparto",
+            TIPOS_REPARTO,
+            index=(
+                TIPOS_REPARTO.index(
+                    registro_gasto["tipo_reparto"]
+                )
+                if registro_gasto["tipo_reparto"]
+                in TIPOS_REPARTO
+                else 0
+            ),
+            key=f"editar_gasto_reparto_{id_gasto}"
+        )
+
+        if editar_tipo_reparto == "Fondo común":
+            editar_personas_gasto = []
+
+        elif editar_tipo_reparto == "Dividir entre los 5":
+            editar_personas_gasto = PERSONAS.copy()
+
+        elif editar_tipo_reparto == "Personas específicas":
+            editar_personas_gasto = st.multiselect(
+                "Personas",
+                PERSONAS,
+                default=[
+                    p for p in personas_actuales
+                    if p in PERSONAS
+                ],
+                key=f"editar_gasto_personas_{id_gasto}"
+            )
+
+        else:
+            default_unica = (
+                personas_actuales[0]
+                if personas_actuales
+                and personas_actuales[0] in PERSONAS
+                else PERSONAS[0]
+            )
+
+            persona_unica_editar = st.selectbox(
+                "Persona",
+                PERSONAS,
+                index=PERSONAS.index(
+                    default_unica
+                ),
+                key=f"editar_gasto_persona_unica_{id_gasto}"
+            )
+
+            editar_personas_gasto = [
+                persona_unica_editar
+            ]
+
+        editar_nota_gasto = st.text_input(
+            "Nota",
+            value=(
+                ""
+                if pd.isna(registro_gasto["nota"])
+                else str(registro_gasto["nota"])
+            ),
+            key=f"editar_gasto_nota_{id_gasto}"
+        )
+
+    gasto_guardar_col, gasto_eliminar_col = st.columns(2)
+
+    with gasto_guardar_col:
+        if st.button(
+            "💾 Guardar cambios del gasto",
+            type="primary",
+            use_container_width=True
+        ):
+            saldo_disponible_edicion = calcular_saldo_caja(
+                impresiones, pagos, gastos
+            )
+
+            if registro_gasto["pagado_por"] == "Caja común":
+                saldo_disponible_edicion += numero_seguro(
+                    registro_gasto["monto"]
+                )
+
+            if (
+                editar_pagado_por == "Caja común"
+                and editar_monto_gasto > saldo_disponible_edicion
+            ):
+                st.error(
+                    "No hay saldo suficiente en el fondo común para guardar "
+                    "este cambio. Debes dividir el gasto o registrar aportes primero."
+                )
+            else:
+                actualizar_gasto(
+                    id_gasto,
+                    editar_fecha_gasto.isoformat(),
+                    editar_concepto_gasto,
+                    editar_categoria_gasto,
+                    editar_monto_gasto,
+                    editar_pagado_por,
+                    editar_tipo_reparto,
+                    editar_personas_gasto,
+                    editar_nota_gasto
+                )
+
+                st.session_state["mensaje"] = (
+                    "Gasto actualizado ✅"
+                )
+
+                st.rerun()
+
+    with gasto_eliminar_col:
+        if st.button("🗑️ Eliminar gasto", use_container_width=True):
+            st.session_state["confirmar_eliminar_gasto_id"] = id_gasto
+        if st.session_state.get("confirmar_eliminar_gasto_id") == id_gasto:
+            st.warning("¿Eliminar este gasto definitivamente?")
+            if st.button("Sí, eliminar"):
+                eliminar_gasto(id_gasto)
+                st.session_state.pop("confirmar_eliminar_gasto_id", None)
+                st.session_state["mensaje"] = "Gasto eliminado"
+                st.rerun()
+
+    if st.button("Cerrar sin guardar"):
+        st.rerun()
+
+
+def filas_editables(tabla, registros, tipo, editar):
+    anchos = [0.55] + [1.8 if c in ("Concepto", "Nota") else 1 for c in tabla.columns]
+    with st.container(border=True):
+        for columna, titulo in zip(st.columns(anchos)[1:], tabla.columns):
+            columna.write(titulo)
+        for indice, fila in tabla.iterrows():
+            celdas = st.columns(anchos, vertical_alignment="center")
+            registro = registros.loc[indice]
+            identificador = int(registro["id"])
+            if celdas[0].button("✏️", key=f"abrir_{tipo}_{identificador}", help=f"Editar {tipo} #{identificador}"):
+                st.session_state.pop(f"confirmar_eliminar_{tipo}_id", None)
+                editar(registro)
+            for celda, valor in zip(celdas[1:], fila):
+                celda.text("" if pd.isna(valor) else str(valor))
 
 
 def seleccionar_destino(nombre):
@@ -1535,11 +2134,15 @@ st.caption("Control de impresiones, costos, caja y pagos")
 PAGINAS = [
     "➕ Nueva impresión",
     "🧵 Inventario",
+    PAGINA_PEDIDOS,
     "📋 Historial",
     "💳 Registrar pago",
     "💰 Fondo común",
     "📊 Resumen"
 ]
+
+if st.session_state.pop("volver_a_pedidos", False):
+    st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
 pagina_activa = st.segmented_control(
     "Navegación",
@@ -1557,11 +2160,25 @@ if pagina_activa is None:
 # NUEVA IMPRESIÓN
 # =========================================================
 
+if pagina_activa == PAGINA_PEDIDOS:
+    mostrar_pedidos()
+
+
 if pagina_activa == "➕ Nueva impresión":
     st.subheader("Nueva impresión")
 
+    activo = st.session_state.get("producto_activo")
+    unidades = 1
+    if activo:
+        st.info(f"Pedido #{activo['pedido']} · {activo['cliente']} · {activo['nombre']}")
+        st.button("Volver al pedido", on_click=salir_del_producto)
+        unidades = st.number_input("Unidades de este producto que salen de esta impresión",
+                                   min_value=1, max_value=activo["pendientes"], key=f"unidades_{activo['solicitud']}")
+        st.caption("Ingresa el tiempo y los gramos totales de esta tanda.")
     link = st.text_input(
-        "Link del modelo",
+        value=activo["link"] if activo else "", disabled=bool(activo),
+        key=f"link_{activo['solicitud']}" if activo else "link_modelo",
+        label="Link del modelo",
         placeholder="Pega aquí el link de MakerWorld..."
     )
 
@@ -1582,12 +2199,13 @@ if pagina_activa == "➕ Nueva impresión":
                 type="primary" if seleccionado else "secondary",
                 use_container_width=True,
                 key=f"persona_{nombre}",
+                disabled=bool(activo),
                 on_click=seleccionar_destino,
                 args=(nombre,)
             )
 
             if (
-                nombre == "Venta"
+                not activo and nombre == "Venta"
                 and st.session_state["destino"] == "Venta"
             ):
                 precio_venta = st.number_input(
@@ -1681,83 +2299,8 @@ if pagina_activa == "➕ Nueva impresión":
             st.error("MakerWorld no entregó materiales para esta impresión.")
         else:
             # ---------------------------------------------------------
-            # Opciones REALES del inventario: solo combinaciones con stock.
-            # El desplegable muestra el stock disponible, pero internamente
-            # seguimos guardando Material + Color por separado.
-            # ---------------------------------------------------------
-            opciones_inventario = {}
-
-            if not inventario_actual.empty:
-                inventario_disponible = inventario_actual[
-                    inventario_actual["gramos_disponibles"].fillna(0) > 0
-                ].copy()
-
-                if not inventario_disponible.empty:
-                    agrupado_stock = (
-                        inventario_disponible
-                        .groupby(["material", "color"], as_index=False)["gramos_disponibles"]
-                        .sum()
-                    )
-
-                    for _, fila_stock in agrupado_stock.iterrows():
-                        material_stock = str(fila_stock["material"]).strip().upper()
-                        color_stock = str(fila_stock["color"]).strip().upper()
-                        gramos_stock = numero_seguro(fila_stock["gramos_disponibles"])
-                        etiqueta = (
-                            f"{emoji_color(color_stock)} {color_stock} — "
-                            f"{gramos_stock:.0f} g disponibles ({material_stock})"
-                        )
-                        opciones_inventario[etiqueta] = {
-                            "Material": material_stock,
-                            "Color": color_stock,
-                            "Disponible": gramos_stock
-                        }
-
-            etiquetas_disponibles = list(opciones_inventario.keys())
-            opcion_vacia = "— Selecciona un color del inventario —"
-            opciones_editor = [opcion_vacia] + etiquetas_disponibles
-
-            if not etiquetas_disponibles:
-                st.error(
-                    "No hay filamento con stock disponible. Agrega rollos en "
-                    "🧵 Inventario antes de registrar la impresión."
-                )
-
-            # ---------------------------------------------------------
-            # Si MakerWorld trae una combinación que sí existe, la usamos.
-            # Si no existe, dejamos la fila pendiente para que el usuario
-            # elija explícitamente un color disponible.
-            # ---------------------------------------------------------
-            def buscar_etiqueta(material, color):
-                material = str(material or "").strip().upper()
-                color = str(color or "").strip().upper()
-                for etiqueta, info in opciones_inventario.items():
-                    if info["Material"] == material and info["Color"] == color:
-                        return etiqueta
-                return opcion_vacia
-
-            editor_base = pd.DataFrame({
-                "Original MakerWorld": [
-                    (
-                        f"{emoji_color(str(fila.get('Color original', 'SIN COLOR')).upper())} "
-                        f"{str(fila.get('Color original', 'SIN COLOR')).upper()} "
-                        f"({str(fila.get('Material original', fila.get('Material', 'PLA'))).upper()})"
-                    )
-                    for _, fila in plan_df.iterrows()
-                ],
-                "Color elegido": [
-                    buscar_etiqueta(fila.get("Material"), fila.get("Color"))
-                    for _, fila in plan_df.iterrows()
-                ],
-                "Gramos": pd.to_numeric(
-                    plan_df.get("Gramos modelo", pd.Series(dtype=float)),
-                    errors="coerce"
-                ).fillna(0).tolist()
-            })
-
-            # ---------------------------------------------------------
-            # Primera fila compacta: tiempo | colores | costo total.
-            # ---------------------------------------------------------
+            stock = stock_por_color(inventario_actual)
+            version = st.session_state.get("materiales_editor_version", 0)
             col_horas, col_minutos, col_colores, col_total = st.columns(
                 [0.55, 0.55, 2.7, 1.25],
                 vertical_alignment="top"
@@ -1798,85 +2341,30 @@ if pagina_activa == "➕ Nueva impresión":
 
             with col_colores:
                 st.caption("🧵 Colores / filamentos")
-                materiales_editor = st.data_editor(
-                    editor_base,
-                    num_rows="dynamic",
-                    use_container_width=True,
-                    hide_index=True,
-                    height=max(120, min(250, 38 + 35 * max(len(editor_base), 1))),
-                    key=(
-                        f"editor_materiales_"
-                        f"{st.session_state.get('materiales_editor_version', 0)}"
-                    ),
-                    column_config={
-                        "Original MakerWorld": st.column_config.TextColumn(
-                            "Original MakerWorld",
-                            disabled=True,
-                            width="medium",
-                            help="Color/material que venía definido en el perfil de MakerWorld."
-                        ),
-                        "Color elegido": st.column_config.SelectboxColumn(
-                            "Color elegido",
-                            options=opciones_editor,
-                            required=True,
-                            width="large",
-                            help=(
-                                "Solo aparecen colores/materiales que actualmente "
-                                "tienen stock disponible."
-                            )
-                        ),
-                        "Gramos": st.column_config.NumberColumn(
-                            "Gramos",
-                            min_value=0.0,
-                            step=1.0,
-                            format="%.0f g",
-                            width="small"
-                        )
-                    }
-                )
-
-            # Convertimos la selección visible del inventario a Material + Color.
-            filas_reales = []
-            filas_sin_color = 0
-            for i, fila_editada in materiales_editor.iterrows():
-                etiqueta = str(fila_editada.get("Color elegido", opcion_vacia))
-                gramos_modelo = numero_seguro(fila_editada.get("Gramos", 0))
-                info = opciones_inventario.get(etiqueta)
-
-                if i < len(plan_df):
-                    material_original = str(
-                        plan_df.iloc[i].get("Material original", plan_df.iloc[i].get("Material", "PLA"))
-                    ).upper()
-                    color_original = str(
-                        plan_df.iloc[i].get("Color original", plan_df.iloc[i].get("Color", "SIN COLOR"))
-                    ).upper()
-                else:
-                    material_original = ""
-                    color_original = ""
-
-                if info is None:
-                    filas_sin_color += 1
-                    filas_reales.append({
-                        "Material": "",
-                        "Color": "",
-                        "Material original": material_original,
-                        "Color original": color_original,
-                        "Gramos modelo": gramos_modelo
-                    })
-                else:
-                    filas_reales.append({
-                        "Material": info["Material"],
-                        "Color": info["Color"],
-                        "Material original": material_original,
-                        "Color original": color_original,
-                        "Gramos modelo": gramos_modelo
-                    })
-
+                filas_reales = []
+                quitar = None
+                for i, fila in enumerate(plan_df.to_dict("records")):
+                    clave = f"filamento_{version}_{i}"
+                    original = fila.get("Color original") or "Sin especificar"
+                    st.caption(f"Filamento {i + 1} · MakerWorld: {original} ({fila.get('Material original', '')})")
+                    material, color = elegir_filamento(stock, clave, fila["Material"], fila["Color"])
+                    gramos = st.number_input("Gramos del modelo", min_value=0.0,
+                                             value=numero_seguro(fila["Gramos modelo"]), key=clave + "_g")
+                    filas_reales.append({**fila, "Material": material, "Color": color, "Gramos modelo": gramos})
+                    if len(plan_df) > 1 and st.button("Quitar filamento", key=clave + "_quitar"):
+                        quitar = i
+                agregar = st.button("Añadir filamento")
+                if quitar is not None or agregar:
+                    if agregar:
+                        filas_reales.append({"Material": "", "Color": "", "Material original": "",
+                                             "Color original": "", "Gramos modelo": 0.0})
+                    else:
+                        filas_reales.pop(quitar)
+                    st.session_state["materiales_plan"] = pd.DataFrame(filas_reales)
+                    st.session_state["materiales_editor_version"] = version + 1
+                    st.rerun()
             materiales_reales = pd.DataFrame(filas_reales)
-
-            if not materiales_reales.empty:
-                # Guardamos las selecciones reales para que persistan en reruns.
-                st.session_state["materiales_plan"] = materiales_reales.copy()
+            filas_sin_color = sum(not fila["Color"] for fila in filas_reales)
 
             # ---------------------------------------------------------
             # Purga automática: 5% si finalmente se usa un solo color,
@@ -1980,47 +2468,22 @@ if pagina_activa == "➕ Nueva impresión":
                     + materiales_reales["Purga extra"]
                 )
 
+                materiales_reales.loc[materiales_reales["Material"] == GENERICO, "Total a descontar"] = 0.0
+
             necesidades = agrupar_necesidades_inventario(materiales_reales)
             faltantes = validar_stock(necesidades, inventario_actual)
 
             # ---------------------------------------------------------
-            # Todo en un solo color: solo ofrece stock que realmente existe.
-            # ---------------------------------------------------------
-            if etiquetas_disponibles:
-                with st.expander("🎨 Usar un solo color para toda la impresión"):
-                    unico1, unico2 = st.columns([3, 1])
-                    with unico1:
-                        opcion_unica = st.selectbox(
-                            "Color / filamento disponible",
-                            etiquetas_disponibles,
-                            key="filamento_unico"
-                        )
-                    with unico2:
-                        st.write("")
-                        st.write("")
-                        if st.button(
-                            "Aplicar a todos",
-                            use_container_width=True,
-                            key="aplicar_filamento_unico"
-                        ):
-                            info_unica = opciones_inventario[opcion_unica]
-                            nuevo_plan = plan_df.copy()
-                            nuevo_plan["Material"] = info_unica["Material"]
-                            nuevo_plan["Color"] = info_unica["Color"]
-                            columnas_plan = [
-                                "Material", "Color", "Material original",
-                                "Color original", "Gramos modelo"
-                            ]
-                            st.session_state["materiales_plan"] = nuevo_plan[
-                                [c for c in columnas_plan if c in nuevo_plan.columns]
-                            ].copy()
-                            st.session_state["materiales_editor_version"] = (
-                                st.session_state.get("materiales_editor_version", 0) + 1
-                            )
-                            # Si la purga no fue personalizada, pasará sola a 5%.
-                            st.rerun()
+            with st.expander("🎨 Usar un solo color para toda la impresión"):
+                material_unico, color_unico = elegir_filamento(stock, f"unico_{version}")
+                if st.button("Aplicar a todos", disabled=not color_unico):
+                    nuevo_plan = materiales_reales.copy()
+                    nuevo_plan["Material"] = material_unico
+                    nuevo_plan["Color"] = color_unico
+                    st.session_state["materiales_plan"] = nuevo_plan
+                    st.session_state["materiales_editor_version"] = version + 1
+                    st.rerun()
 
-            # ---------------------------------------------------------
             # Revisión compacta de stock.
             # ---------------------------------------------------------
             if filas_sin_color:
@@ -2034,7 +2497,7 @@ if pagina_activa == "➕ Nueva impresión":
                 for (material, color), necesario in necesidades.items():
                     disponible = stock_disponible(material, color, inventario_actual)
                     resumen_stock.append({
-                        "Color": f"{emoji_color(color)} {color} ({material})",
+                        "Color": f"{color} ({material})",
                         "Necesario": necesario,
                         "Disponible": disponible,
                         "Quedaría": disponible - necesario
@@ -2084,7 +2547,8 @@ if pagina_activa == "➕ Nueva impresión":
             ganancia = 0 if destino_actual == "Todos" else precio_venta_actual - costo_total
             if destino_actual == "Todos":
                 st.caption(f"Costo compartido entre los cinco: {formatear_clp(costo_total / len(PERSONAS))} por persona (aprox.).")
-            st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
+            if not activo:
+                st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
 
             st.divider()
             fecha_impresion = st.date_input(
@@ -2096,9 +2560,8 @@ if pagina_activa == "➕ Nueva impresión":
                 type="primary",
                 disabled=(
                     bool(faltantes)
-                    or not bool(necesidades)
+                    or peso_modelo <= 0
                     or filas_sin_color > 0
-                    or not bool(etiquetas_disponibles)
                 )
             ):
                 # Revalidamos justo antes de guardar por si otra persona usó stock.
@@ -2115,25 +2578,31 @@ if pagina_activa == "➕ Nueva impresión":
                         ensure_ascii=False
                     )
 
-                    impresion_id = guardar_impresion(
-                        fecha_impresion.isoformat(),
-                        destino_actual,
-                        st.session_state["link_calculado"],
-                        resultado["modelo"],
-                        resultado["perfil"],
-                        tiempo_editado,
-                        peso_modelo,
-                        materiales_json,
-                        costo_material,
-                        costo_electricidad,
-                        costo_depreciacion,
-                        costo_total,
-                        precio_venta_actual,
-                        ganancia
-                    )
-
                     try:
-                        descontar_inventario(necesidades, impresion_id)
+                        impresion_id = guardar_impresion(
+                            fecha_impresion.isoformat(),
+                            destino_actual,
+                            st.session_state["link_calculado"],
+                            resultado["modelo"],
+                            resultado["perfil"],
+                            tiempo_editado,
+                            peso_modelo,
+                            materiales_json,
+                            costo_material,
+                            costo_electricidad,
+                            costo_depreciacion,
+                            costo_total,
+                            precio_venta_actual,
+                            ganancia,
+                            **(dict(producto_activo=activo, unidades=unidades, necesidades=necesidades) if activo else {})
+                        )
+
+                    except Exception as exc:
+                        st.error(f"No se pudo confirmar la impresión. Revisa el pedido antes de reintentar. {exc}")
+                        st.stop()
+                    try:
+                        if necesidades and not activo:
+                            descontar_inventario(necesidades, impresion_id)
                     except Exception:
                         # Si falla el descuento, quitamos la impresión recién creada
                         # para no dejar un registro que no consumió inventario.
@@ -2142,9 +2611,12 @@ if pagina_activa == "➕ Nueva impresión":
 
                     st.session_state["mensaje"] = (
                         f"Impresión #{impresion_id} guardada para {destino_actual} "
-                        f"y stock descontado ✅"
+                        + ("· stock actualizado ✅" if necesidades else "· sin descuento de stock ✅")
                     )
 
+                    if activo:
+                        st.session_state.pop("producto_activo", None)
+                        st.session_state["volver_a_pedidos"] = True
                     for clave in ["resultado", "materiales_plan"]:
                         st.session_state.pop(clave, None)
                     st.rerun()
@@ -2235,45 +2707,37 @@ if pagina_activa == "🧵 Inventario":
     if inventario.empty:
         st.info("Todavía no hay rollos registrados.")
     else:
-        resumen_inv = (
-            inventario.groupby(["material", "color"], as_index=False)
-            .agg(
-                Stock_g=("gramos_disponibles", "sum"),
-                Comprado_g=("gramos_iniciales", "sum"),
-                Lotes=("id", "count")
-            )
-            .sort_values(["material", "color"])
-        )
-        resumen_inv["Stock_kg"] = resumen_inv["Stock_g"] / 1000
-        resumen_inv["Estado"] = resumen_inv["Stock_g"].apply(
-            lambda x: "⚠️ Stock bajo" if x <= STOCK_BAJO_G else "✅ OK"
-        )
-        resumen_mostrar = resumen_inv[
-            ["material", "color", "Stock_g", "Stock_kg", "Lotes", "Estado"]
-        ].copy()
-        resumen_mostrar.columns = [
-            "Material", "Color", "Stock (g)", "Stock (kg)", "Lotes", "Estado"
-        ]
-        st.dataframe(
-            resumen_mostrar,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Stock (g)": st.column_config.NumberColumn(format="%.0f g"),
-                "Stock (kg)": st.column_config.NumberColumn(format="%.2f kg")
-            }
-        )
+        stock = stock_por_color(inventario)
+        tipos = sorted({m for m, c in stock})
+        anchos = [1.4] + [1] * len(tipos)
+        encabezados = st.columns(anchos)
+        for columna, titulo in zip(encabezados, ["Color", *tipos]):
+            columna.write(titulo)
+        for color in sorted({c for m, c in stock}):
+            columnas = st.columns(anchos)
+            columnas[0].markdown(etiqueta_color(color))
+            for columna, material in zip(columnas[1:], tipos):
+                cantidad = stock.get((material, color))
+                if cantidad is None:
+                    columna.write("—")
+                    continue
+                aviso = "⚠️ " if cantidad <= STOCK_BAJO_G else ""
+                texto = f"{aviso}{cantidad:,.0f} g".replace(",", ".")
+                if columna.button(texto, key=f"stock_{material}_{color}", help=f"Ver lotes de {material} {color}"):
+                    st.session_state["filtro_lotes"] = (material, color)
 
-        bajos = resumen_inv[resumen_inv["Stock_g"] <= STOCK_BAJO_G]
-        for _, fila in bajos.iterrows():
-            st.warning(
-                f"Stock bajo: {fila['material']} {fila['color']} — "
-                f"quedan {fila['Stock_g']:.0f} g."
-            )
-
-        with st.expander("🔧 Ajustar stock de un lote"):
+        filtro = st.session_state.get("filtro_lotes")
+        lotes = inventario
+        if filtro and filtro in stock:
+            material, color = filtro
+            lotes = inventario[(inventario["material"] == material) & (inventario["color"] == color)]
+            st.caption(f"{material} · {color} · {len(lotes)} lote(s)")
+            if st.button("Ver todos los lotes"):
+                st.session_state.pop("filtro_lotes", None)
+                st.rerun()
+        with st.expander("🔧 Ajustar stock de un lote", expanded=bool(filtro)):
             opciones_lotes = {}
-            for _, lote in inventario.iterrows():
+            for _, lote in lotes.iterrows():
                 etiqueta = (
                     f"Lote #{int(lote['id'])} | {lote['material']} {lote['color']} | "
                     f"{numero_seguro(lote['gramos_disponibles']):.0f} g disponibles"
@@ -2337,9 +2801,10 @@ if pagina_activa == "📊 Resumen":
     # CAJA ACUMULADA
     # -----------------------------------------------------
 
-    ingresos_ventas_totales = total_ventas_cobradas(impresiones)
+    pedidos = pedidos_guardados(detalle=True)
+    ingresos_ventas_totales = total_ventas_cobradas(impresiones) + sum(p["total"] for p in pedidos if p["fecha_pago"])
 
-    saldo_caja = calcular_saldo_caja(impresiones, pagos, gastos)
+    saldo_caja = calcular_saldo_caja(impresiones, pagos, gastos, pedidos)
 
     efectos_gastos_total = efectos_gastos_por_persona(
         gastos
@@ -2836,13 +3301,10 @@ if pagina_activa == "📊 Resumen":
 
     st.write("### 🛍️ Ventas")
 
-    ventas_periodo = (
-        impresiones_periodo[
-            impresiones_periodo["persona"] == "Venta"
-        ]
-        if not impresiones_periodo.empty
-        else pd.DataFrame()
-    )
+    ventas_periodo = ventas_por_pedido(impresiones, pedidos)
+    if fecha_inicio and fecha_fin and not ventas_periodo.empty:
+        ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
+    st.caption("Los pedidos se agrupan por fecha de creación. El costo suma sus impresiones vinculadas.")
 
     total_ventas = (
         ventas_periodo["precio_venta"].sum()
@@ -2894,31 +3356,28 @@ if pagina_activa == "📊 Resumen":
     if ventas_periodo.empty:
         st.info("No hay ventas en el período seleccionado.")
     else:
-        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False)
-        pagadas = detalle["pago_validado"].eq(True).fillna(False)
-        for titulo, grupo in (
-            ("Pendientes de cobro", detalle.loc[~pagadas]),
-            ("Cobradas", detalle.loc[pagadas]),
-        ):
-            cantidad = len(grupo)
-            subtotal = formatear_clp(grupo["precio_venta"].sum())
-            st.markdown(f"##### {titulo} · {cantidad} {'venta' if cantidad == 1 else 'ventas'} · {subtotal}")
-            if grupo.empty:
-                st.caption("Sin ventas en este grupo para el período seleccionado.")
-                continue
-            st.dataframe(
-                grupo[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia"]],
-                column_config={
-                    "id": "ID",
-                    "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
-                    "modelo": "Modelo",
-                    "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
-                    "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
-                    "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
-                },
-                hide_index=True,
-                use_container_width=True,
-            )
+        cobrado = total_ventas_cobradas(ventas_periodo)
+        st.caption(
+            f"Cobrado: {formatear_clp(cobrado)} · "
+            f"Pendiente de cobro: {formatear_clp(total_ventas - cobrado)}"
+        )
+        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
+        detalle["Pago"] = detalle["pago_validado"].eq(True).map(
+            {True: "Cobrado", False: "Pendiente"}
+        )
+        st.dataframe(
+            detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
+            column_config={
+                "id": "ID",
+                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+                "modelo": "Modelo",
+                "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
+                "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
+                "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
+            },
+            hide_index=True,
+            use_container_width=True,
+        )
 
 
 # =========================================================
@@ -3321,6 +3780,12 @@ if pagina_activa == "📋 Historial":
             tabla_impresiones.loc[ventas, "pago"] = "Pendiente"
             tabla_impresiones.loc[ventas & validadas, "pago"] = "Validado"
 
+            vinculadas = visibles["producto_pedido_id"].notna()
+            if vinculadas.any():
+                pagos_productos = {p["id"]: ("Personal" if ped["destino"] != "Venta" else ("Pagado" if ped["fecha_pago"] else "Pendiente"))
+                                   for ped in pedidos_guardados(detalle=True) for p in ped["productos_pedido"]}
+                tabla_impresiones.loc[vinculadas, "pago"] = visibles.loc[vinculadas, "producto_pedido_id"].map(
+                    lambda pid: "Pedido · " + pagos_productos.get(pid, "Ver pedido"))
             tabla_impresiones.columns = [
                 "ID",
                 "Fecha",
@@ -3352,8 +3817,8 @@ if pagina_activa == "📋 Historial":
                         celda.text(str(valor))
 
                     pago = celdas[-1]
-                    if fila["Pago"] == "—":
-                        pago.text("—")
+                    if fila["Pago"] == "—" or fila["Pago"].startswith("Pedido ·"):
+                        pago.text(fila["Pago"])
                         continue
 
                     id_venta = int(fila["ID"])
@@ -3418,166 +3883,7 @@ if pagina_activa == "📋 Historial":
                 "Nota"
             ]
 
-            st.dataframe(
-                tabla_pagos,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.divider()
-            st.write("### ✏️ Editar pago")
-
-            opciones_pagos = {}
-
-            for _, fila in visibles.iterrows():
-                texto = (
-                    f"ID {fila['id']} | "
-                    f"{fila['persona']} | "
-                    f"{formatear_clp(fila['monto'])}"
-                )
-
-                opciones_pagos[
-                    texto
-                ] = int(fila["id"])
-
-            seleccion_pago = st.selectbox(
-                "Selecciona un pago",
-                list(opciones_pagos.keys()),
-                key="editar_pago_select"
-            )
-
-            id_pago = opciones_pagos[
-                seleccion_pago
-            ]
-
-            registro_pago = visibles[
-                visibles["id"] == id_pago
-            ].iloc[0]
-
-            p1, p2 = st.columns(2)
-
-            with p1:
-                editar_fecha_pago = st.date_input(
-                    "Fecha",
-                    value=registro_pago["fecha"].date(),
-                    format="DD/MM/YYYY",
-                    key=f"editar_pago_fecha_{id_pago}"
-                )
-
-                editar_persona_pago = st.selectbox(
-                    "Persona",
-                    PERSONAS,
-                    index=PERSONAS.index(
-                        registro_pago["persona"]
-                    ),
-                    key=f"editar_pago_persona_{id_pago}"
-                )
-
-                destinos = [FONDO, *PERSONAS]
-                editar_destinatario = st.selectbox(
-                    "Recibió", destinos, index=destinos.index(registro_pago["destinatario"]),
-                    key=f"editar_destinatario_{id_pago}"
-                )
-
-            with p2:
-                editar_monto_pago_texto = st.text_input(
-                    "Monto ($)",
-                    value=formatear_clp(
-                        registro_pago["monto"]
-                    ),
-                    key=f"editar_pago_monto_{id_pago}"
-                )
-                editar_monto_pago = parsear_clp(
-                    editar_monto_pago_texto
-                )
-
-                nota_actual = (
-                    ""
-                    if pd.isna(registro_pago["nota"])
-                    else str(registro_pago["nota"])
-                )
-
-                editar_nota_pago = st.text_input(
-                    "Nota",
-                    value=nota_actual,
-                    key=f"editar_pago_nota_{id_pago}"
-                )
-
-            pago_guardar_col, pago_eliminar_col = st.columns(2)
-
-            with pago_guardar_col:
-                if st.button(
-                    "💾 Guardar cambios del pago",
-                    disabled=editar_destinatario == editar_persona_pago or editar_monto_pago <= 0,
-                    type="primary",
-                    use_container_width=True
-                ):
-                    actualizar_pago(
-                        id_pago,
-                        editar_fecha_pago.isoformat(),
-                        editar_persona_pago,
-                        editar_monto_pago,
-                        editar_nota_pago,
-                        editar_destinatario
-                    )
-
-                    st.session_state["mensaje"] = (
-                        "Pago actualizado ✅"
-                    )
-
-                    st.rerun()
-
-            with pago_eliminar_col:
-                if st.button(
-                    "🗑️ Eliminar pago",
-                    use_container_width=True,
-                    key=f"pedir_eliminar_pago_{id_pago}"
-                ):
-                    st.session_state[
-                        "confirmar_eliminar_pago_id"
-                    ] = id_pago
-
-                if (
-                    st.session_state.get(
-                        "confirmar_eliminar_pago_id"
-                    )
-                    == id_pago
-                ):
-                    st.warning(
-                        "¿Seguro que quieres eliminar este pago? "
-                        "Esta acción no se puede deshacer."
-                    )
-
-                    confirmar_pago_col, cancelar_pago_col = st.columns(2)
-
-                    with confirmar_pago_col:
-                        if st.button(
-                            "Sí, eliminar",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"confirmar_eliminar_pago_{id_pago}"
-                        ):
-                            eliminar_pago(id_pago)
-                            st.session_state.pop(
-                                "confirmar_eliminar_pago_id",
-                                None
-                            )
-                            st.session_state["mensaje"] = (
-                                "Pago eliminado 🗑️"
-                            )
-                            st.rerun()
-
-                    with cancelar_pago_col:
-                        if st.button(
-                            "Cancelar",
-                            use_container_width=True,
-                            key=f"cancelar_eliminar_pago_{id_pago}"
-                        ):
-                            st.session_state.pop(
-                                "confirmar_eliminar_pago_id",
-                                None
-                            )
-                            st.rerun()
+            filas_editables(tabla_pagos, visibles, "pago", editar_pago_desde_fila)
 
     # -----------------------------------------------------
     # HISTORIAL GASTOS
@@ -3624,216 +3930,5 @@ if pagina_activa == "📋 Historial":
                 "Nota"
             ]
 
-            st.dataframe(
-                tabla_gastos,
-                use_container_width=True,
-                hide_index=True
-            )
+            filas_editables(tabla_gastos, visibles, "gasto", editar_gasto_desde_fila)
 
-            st.divider()
-            st.write("### ✏️ Editar gasto")
-
-            opciones_gastos = {}
-
-            for _, fila in visibles.iterrows():
-                texto = (
-                    f"ID {fila['id']} | "
-                    f"{fila['concepto']} | "
-                    f"{formatear_clp(fila['monto'])}"
-                )
-
-                opciones_gastos[
-                    texto
-                ] = int(fila["id"])
-
-            seleccion_gasto = st.selectbox(
-                "Selecciona un gasto",
-                list(opciones_gastos.keys()),
-                key="editar_gasto_select"
-            )
-
-            id_gasto = opciones_gastos[
-                seleccion_gasto
-            ]
-
-            registro_gasto = visibles[
-                visibles["id"] == id_gasto
-            ].iloc[0]
-
-            try:
-                personas_actuales = json.loads(
-                    registro_gasto["personas"] or "[]"
-                )
-            except Exception:
-                personas_actuales = []
-
-            eg1, eg2 = st.columns(2)
-
-            with eg1:
-                editar_fecha_gasto = st.date_input(
-                    "Fecha",
-                    value=registro_gasto["fecha"].date(),
-                    format="DD/MM/YYYY",
-                    key=f"editar_gasto_fecha_{id_gasto}"
-                )
-
-                editar_concepto_gasto = st.text_input(
-                    "Concepto",
-                    value=str(
-                        registro_gasto["concepto"]
-                    ),
-                    key=f"editar_gasto_concepto_{id_gasto}"
-                )
-
-                editar_categoria_gasto = st.selectbox(
-                    "Categoría",
-                    CATEGORIAS_GASTO,
-                    index=(
-                        CATEGORIAS_GASTO.index(
-                            registro_gasto["categoria"]
-                        )
-                        if registro_gasto["categoria"]
-                        in CATEGORIAS_GASTO
-                        else 0
-                    ),
-                    key=f"editar_gasto_categoria_{id_gasto}"
-                )
-
-                editar_monto_gasto = st.number_input(
-                    "Monto ($)",
-                    min_value=0.0,
-                    value=numero_seguro(
-                        registro_gasto["monto"]
-                    ),
-                    step=1000.0,
-                    key=f"editar_gasto_monto_{id_gasto}"
-                )
-
-            with eg2:
-                opciones_pagador = ["Caja común"] + PERSONAS
-
-                editar_pagado_por = st.selectbox(
-                    "Pagado por",
-                    opciones_pagador,
-                    index=(
-                        opciones_pagador.index(
-                            registro_gasto["pagado_por"]
-                        )
-                        if registro_gasto["pagado_por"]
-                        in opciones_pagador
-                        else 0
-                    ),
-                    key=f"editar_gasto_pagador_{id_gasto}"
-                )
-
-                editar_tipo_reparto = st.selectbox(
-                    "Reparto",
-                    TIPOS_REPARTO,
-                    index=(
-                        TIPOS_REPARTO.index(
-                            registro_gasto["tipo_reparto"]
-                        )
-                        if registro_gasto["tipo_reparto"]
-                        in TIPOS_REPARTO
-                        else 0
-                    ),
-                    key=f"editar_gasto_reparto_{id_gasto}"
-                )
-
-                if editar_tipo_reparto == "Fondo común":
-                    editar_personas_gasto = []
-
-                elif editar_tipo_reparto == "Dividir entre los 5":
-                    editar_personas_gasto = PERSONAS.copy()
-
-                elif editar_tipo_reparto == "Personas específicas":
-                    editar_personas_gasto = st.multiselect(
-                        "Personas",
-                        PERSONAS,
-                        default=[
-                            p for p in personas_actuales
-                            if p in PERSONAS
-                        ],
-                        key=f"editar_gasto_personas_{id_gasto}"
-                    )
-
-                else:
-                    default_unica = (
-                        personas_actuales[0]
-                        if personas_actuales
-                        and personas_actuales[0] in PERSONAS
-                        else PERSONAS[0]
-                    )
-
-                    persona_unica_editar = st.selectbox(
-                        "Persona",
-                        PERSONAS,
-                        index=PERSONAS.index(
-                            default_unica
-                        ),
-                        key=f"editar_gasto_persona_unica_{id_gasto}"
-                    )
-
-                    editar_personas_gasto = [
-                        persona_unica_editar
-                    ]
-
-                editar_nota_gasto = st.text_input(
-                    "Nota",
-                    value=(
-                        ""
-                        if pd.isna(registro_gasto["nota"])
-                        else str(registro_gasto["nota"])
-                    ),
-                    key=f"editar_gasto_nota_{id_gasto}"
-                )
-
-            gasto_guardar_col, gasto_eliminar_col = st.columns(2)
-
-            with gasto_guardar_col:
-                if st.button(
-                    "💾 Guardar cambios del gasto",
-                    type="primary",
-                    use_container_width=True
-                ):
-                    saldo_disponible_edicion = calcular_saldo_caja(
-                        impresiones, pagos, gastos
-                    )
-
-                    if registro_gasto["pagado_por"] == "Caja común":
-                        saldo_disponible_edicion += numero_seguro(
-                            registro_gasto["monto"]
-                        )
-
-                    if (
-                        editar_pagado_por == "Caja común"
-                        and editar_monto_gasto > saldo_disponible_edicion
-                    ):
-                        st.error(
-                            "No hay saldo suficiente en el fondo común para guardar "
-                            "este cambio. Debes dividir el gasto o registrar aportes primero."
-                        )
-                    else:
-                        actualizar_gasto(
-                            id_gasto,
-                            editar_fecha_gasto.isoformat(),
-                            editar_concepto_gasto,
-                            editar_categoria_gasto,
-                            editar_monto_gasto,
-                            editar_pagado_por,
-                            editar_tipo_reparto,
-                            editar_personas_gasto,
-                            editar_nota_gasto
-                        )
-
-                        st.session_state["mensaje"] = (
-                            "Gasto actualizado ✅"
-                        )
-
-                        st.rerun()
-
-            with gasto_eliminar_col:
-                if st.button("🗑️ Eliminar gasto", use_container_width=True):
-                    confirmar_borrado_gasto(
-                        id_gasto, registro_gasto["concepto"], registro_gasto["monto"]
-                    )
