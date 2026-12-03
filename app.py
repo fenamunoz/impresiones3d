@@ -1214,7 +1214,7 @@ def db_pedidos():
 def pedidos_guardados(detalle=False):
     campos = "id,cliente,destino,fecha,fecha_prometida,total,fecha_pago"
     if detalle:
-        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
+        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,precio_unitario,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
     filas = []
     while True:
         pagina = db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499).execute().data
@@ -1243,9 +1243,31 @@ def hoy_chile():
     return datetime.now(ZoneInfo("America/Santiago")).date()
 
 
+def guardar_precio_fila(clave, registro, es_impresion=False):
+    campo = "precio_venta" if es_impresion else "precio_unitario"
+    anterior = registro.get(campo)
+    nuevo = st.session_state[clave]
+    cambios = {campo: nuevo}
+    if es_impresion:
+        cambios[campo] = nuevo or 0
+        cambios["ganancia"] = cambios[campo] - numero_seguro(registro["costo_total"])
+    tabla = "impresiones" if es_impresion else "productos_pedido"
+    try:
+        consulta = db_pedidos().table(tabla).update(cambios).eq("id", registro["id"])
+        consulta = consulta.is_(campo, "null") if anterior is None else consulta.eq(campo, anterior)
+        if es_impresion:
+            consulta = consulta.eq("pago_validado", False).eq("costo_total", registro["costo_total"])
+        if consulta.execute().data:
+            return
+        st.warning("La fila cambió. Revisa su precio actualizado.")
+    except Exception:
+        st.error("No se pudo confirmar el precio. Revisa el valor antes de continuar.")
+    st.session_state.pop(clave, None)
+
+
 def preparar_producto(pedido, producto, pendientes):
     st.session_state["producto_activo"] = dict(id=producto["id"], pedido=pedido["id"], cliente=pedido["cliente"],
-        nombre=producto["nombre"], total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
+        nombre=producto["nombre"], precio_unitario=producto.get("precio_unitario"), total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
     st.session_state["pagina_activa"] = "➕ Nueva impresión"
     st.session_state["destino"] = pedido["destino"]
     for clave in ("resultado", "materiales_plan", "link_calculado"):
@@ -1341,7 +1363,14 @@ def mostrar_pedidos():
                 pid = p["id"]
                 pendientes = p["cantidad"] - impresos
                 disponibles = impresos - entregados
-                producto, avance, enlace, preparar = st.columns([2.8, 2.3, 0.9, 1.3], vertical_alignment="center")
+                if personal or pedido["fecha_pago"]:
+                    producto, avance, enlace, preparar = st.columns([2.8, 2.3, 0.9, 1.3], vertical_alignment="center")
+                else:
+                    producto, importe, avance, enlace, preparar = st.columns([2.2, 1.2, 2, 0.8, 1.3], vertical_alignment="center")
+                    clave_precio = f"unitario_{pid}_{p.get('precio_unitario')}"
+                    importe.number_input("Precio por unidad ($)", min_value=0, step=100, value=p.get("precio_unitario"),
+                                         key=clave_precio, on_change=guardar_precio_fila, args=(clave_precio, p),
+                                         disabled=not pendientes, placeholder="Por definir")
                 producto.write(f"**{p['nombre']}** × {p['cantidad']}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
                 estado = f"Por imprimir {pendientes} · Impresas {impresos}"
                 avance.caption(estado if personal else f"{estado} · Entregadas {entregados}")
@@ -1356,17 +1385,19 @@ def mostrar_pedidos():
                             continue
                         iid = int(imp["id"])
                         precio = int(imp["precio_venta"] or 0)
-                        linea, boton = st.columns([3, 1], vertical_alignment="center")
+                        linea, importe_imp, boton = st.columns([2, 1, 1], vertical_alignment="center")
                         estado_pago = ("Pagada" if pagada else "Pendiente de cobro") if precio else "Precio por definir"
                         fecha_cobro = f" · {imp['fecha_cobro']}" if pagada and imp.get("fecha_cobro") else ""
-                        linea.caption(f"Impresión #{iid} · {formatear_clp(precio)} · {estado_pago}{fecha_cobro}")
+                        linea.caption(f"Impresión #{iid} · {estado_pago}{fecha_cobro}")
+                        clave_imp = f"importe_imp_{iid}_{precio}_{pagada}"
+                        importe_imp.number_input("Monto impresión ($)", value=precio, min_value=0, step=100,
+                                                 key=clave_imp, disabled=pagada, on_change=guardar_precio_fila,
+                                                 args=(clave_imp, imp, True))
                         if boton.button("Desmarcar pago" if pagada else "Marcar pagada", key=f"cobro_imp_{iid}_{pagada}",
                                         disabled=not precio and not pagada):
                             actualizado = cambiar_pago_venta(iid, precio, pagada, vinculada=True)
                             st.session_state["mensaje"] = "Pago actualizado." if actualizado else "La impresión cambió. Revisa su estado."
                             st.rerun()
-                        if not precio:
-                            linea.caption(f"Asigna el monto con el ✏️ de la impresión #{iid} en Historial.")
                 if disponibles and not personal:
                     with st.expander(f"Registrar entrega · {p['nombre']}"):
                         cantidad = st.number_input("Unidades a entregar", min_value=1, max_value=disponibles,
@@ -2235,7 +2266,8 @@ if pagina_activa == "➕ Nueva impresión":
 
     if activo and activo.get("destino") == "Venta":
         precio_venta = st.number_input("Monto de venta de esta impresión ($)", min_value=0, step=100,
-            key=f"precio_imp_{activo['solicitud']}", help="Monto de toda esta tanda, incluidas las unidades que seleccionaste.")
+            value=int(activo.get("precio_unitario") or 0) * unidades,
+            key=f"precio_imp_{activo['solicitud']}_{unidades}", help="Monto de toda esta tanda, incluidas las unidades que seleccionaste.")
         if activo.get("fecha_pago"):
             st.caption("Este pedido ya se cobró completo. El precio queda como detalle de la impresión.")
 
