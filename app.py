@@ -1,3 +1,5 @@
+from hashlib import sha256
+from html import escape
 import base64
 import re
 import json
@@ -328,16 +330,7 @@ def muestra_color(nombre):
              "TURQUESA": (64, 224, 208), "FUCSIA": (255, 0, 160)}
     palabras = str(nombre).upper().split()
     rgb = next((tonos[p] for p in palabras if p in tonos), None)
-    relleno = "none" if rgb is None else "#%02x%02x%02x" % rgb
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
-           f'<rect x="1" y="1" width="14" height="14" rx="2" '
-           f'stroke="#909090" fill="{relleno}"/></svg>')
-    imagen = base64.b64encode(svg.encode()).decode()
-    return f"![Muestra](data:image/svg+xml;base64,{imagen})"
-
-
-def etiqueta_color(nombre):
-    return f"{muestra_color(nombre)} {nombre}"
+    return "transparent" if rgb is None else "#%02x%02x%02x" % rgb
 
 
 def stock_por_color(inventario):
@@ -363,12 +356,22 @@ def elegir_filamento(stock, clave, material="", color=""):
 
     def etiqueta(c):
         if material == GENERICO:
-            return etiqueta_color(c) if c in colores else c
-        return f"{etiqueta_color(c)} · {stock[material, c]:,.0f} g".replace(",", ".")
+            return f"**■** {c}" if c in colores else c
+        return f"**■** {c} · {stock[material, c]:,.0f} g".replace(",", ".")
 
-    elegido = st.radio("Color", opciones, format_func=etiqueta, horizontal=True,
-                       index=opciones.index(color) if color in opciones else None,
-                       key=f"{clave}_{material}_color")
+    grupo = "muestras_" + sha256(clave.encode()).hexdigest()[:16]
+    selector = f".st-key-{grupo} [role=radiogroup] > label"
+    reglas = [
+        f"{selector}:nth-of-type({i}) strong {{background-color:{muestra_color(c)};}}"
+        for i, c in enumerate(opciones, 1)
+    ]
+    with st.container(key=grupo):
+        estilo = (selector + " strong {display:inline-block;width:0.9em;height:0.9em;"
+                  "border:1px solid #999;border-radius:2px;color:transparent;line-height:0.9em;}")
+        st.markdown("<style>" + estilo + "".join(reglas) + "</style>", unsafe_allow_html=True)
+        elegido = st.radio("Color", opciones, format_func=etiqueta, horizontal=True,
+                           index=opciones.index(color) if color in opciones else None,
+                           key=f"{clave}_{material}_color")
     if elegido == "Escribir otro color…":
         elegido = st.text_input("Nombre del color", key=f"{clave}_nuevo").strip().upper()
     return material, elegido or ""
@@ -589,7 +592,7 @@ def guardar_impresion(
 
     if producto_activo:
         consumos = [dict(material=m, color=c, gramos=g) for (m,c),g in (necesidades or {}).items()]
-        respuesta = db_pedidos().rpc("imprimir_producto_pedido", dict(
+        respuesta = db_pedidos().rpc("imprimir_pedido_con_precio", dict(
             p_solicitud=producto_activo["solicitud"], p_producto=producto_activo["id"],
             p_unidades=unidades, p_fila=fila, p_consumos=consumos)).execute()
         return int(respuesta.data)
@@ -633,9 +636,10 @@ def actualizar_impresion(
     )
 
 
-def cambiar_pago_venta(registro_id, precio, pagado):
+def cambiar_pago_venta(registro_id, precio, pagado, vinculada=False):
+    db = db_pedidos() if vinculada else conectar_db()
     respuesta = (
-        conectar_db().table("impresiones")
+        db.table("impresiones")
         .update({"pago_validado": not pagado})
         .eq("id", int(registro_id))
         .eq("persona", "Venta")
@@ -1210,7 +1214,7 @@ def db_pedidos():
 def pedidos_guardados(detalle=False):
     campos = "id,cliente,destino,fecha,fecha_prometida,total,fecha_pago"
     if detalle:
-        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,impresiones(id,fecha,modelo,unidades_pedido,costo_total),entregas_pedido(fecha,cantidad))"
+        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
     filas = []
     while True:
         pagina = db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499).execute().data
@@ -1220,10 +1224,11 @@ def pedidos_guardados(detalle=False):
 
 
 def ventas_por_pedido(impresiones, pedidos):
-    ventas = impresiones.loc[impresiones["persona"].eq("Venta") & impresiones["producto_pedido_id"].isna()].copy()
+    legacy = {p["id"] for pedido in pedidos if pedido["fecha_pago"] for p in pedido["productos_pedido"]}
+    ventas = impresiones.loc[impresiones["persona"].eq("Venta") & ~impresiones["producto_pedido_id"].isin(legacy)].copy()
     filas = []
     for pedido in pedidos:
-        if pedido["destino"] != "Venta":
+        if pedido["destino"] != "Venta" or not pedido["fecha_pago"]:
             continue
         costo = sum(float(i["costo_total"] or 0) for p in pedido["productos_pedido"] for i in p["impresiones"])
         total = pedido["total"]
@@ -1240,7 +1245,7 @@ def hoy_chile():
 
 def preparar_producto(pedido, producto, pendientes):
     st.session_state["producto_activo"] = dict(id=producto["id"], pedido=pedido["id"], cliente=pedido["cliente"],
-        nombre=producto["nombre"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
+        nombre=producto["nombre"], total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
     st.session_state["pagina_activa"] = "➕ Nueva impresión"
     st.session_state["destino"] = pedido["destino"]
     for clave in ("resultado", "materiales_plan", "link_calculado"):
@@ -1261,7 +1266,6 @@ def nuevo_pedido():
     destino = st.selectbox("¿Para quién?", PERSONAS + ["Todos"]) if personal else "Venta"
     cliente = destino if personal else st.text_input("Nombre del cliente", key=f"cliente_{solicitud}")
     fecha = None if personal else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
-    total = None if personal else st.number_input("Total acordado del pedido ($, opcional)", min_value=1, value=None, step=100)
     st.caption("Pega un link o escribe el ID numérico del modelo de MakerWorld por fila. Puedes dejar la cantidad vacía si es una unidad.")
     productos = st.data_editor(pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")]),
         num_rows="dynamic", hide_index=True, use_container_width=True, key=f"productos_{solicitud}",
@@ -1287,7 +1291,7 @@ def nuevo_pedido():
             return
         try:
             resultado = db_pedidos().rpc("crear_pedido_venta", dict(p_solicitud=solicitud, p_cliente=cliente.strip(), p_destino=destino,
-                p_fecha=fecha.isoformat() if fecha else None, p_total=total, p_productos=filas)).execute()
+                p_fecha=fecha.isoformat() if fecha else None, p_total=None, p_productos=filas)).execute()
         except Exception as exc:
             st.error(f"No se pudo confirmar el pedido. Puedes reintentar. {exc}")
             return
@@ -1297,11 +1301,12 @@ def nuevo_pedido():
 
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
-    if st.button("➕ Guardar pedido o modelo", type="primary"):
+    nuevo, tipo, estado_filtro = st.columns([1.2, 1.2, 2.4], vertical_alignment="bottom")
+    if nuevo.button("➕ Guardar pedido o modelo", type="primary"):
         st.session_state["borrador_pedido"] = str(uuid4())
         nuevo_pedido()
-    grupo = st.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
-    filtro = st.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
+    grupo = tipo.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
+    filtro = estado_filtro.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
     encontrados = 0
     for pedido in pedidos_guardados(detalle=True):
         personal = pedido["destino"] != "Venta"
@@ -1315,6 +1320,8 @@ def mostrar_pedidos():
                 continue
             if filtro == "Por entregar" and entregados >= impresos:
                 continue
+            if filtro == "Por cobrar" and not any(not i["pago_validado"] for i in p["impresiones"]):
+                continue
             productos.append((p, impresos, entregados))
         if not productos or (filtro == "Por cobrar" and pedido["fecha_pago"]):
             continue
@@ -1322,25 +1329,44 @@ def mostrar_pedidos():
         n = pedido["id"]
         with st.container(border=True):
             titulo = "Guardado" if personal else "Pedido"
-            st.subheader(f"{titulo} #{n} · {pedido['cliente']}")
-            if personal:
-                st.caption(f"Guardado el {pedido['fecha']}")
-            else:
-                st.caption(f"Pedido el {pedido['fecha']} · Entrega acordada: {pedido['fecha_prometida'] or 'por definir'}")
+            cabecera, fechas = st.columns([1, 2], vertical_alignment="center")
+            cabecera.markdown(f"**{titulo} #{n} · {pedido['cliente']}**")
+            fecha_pedido = date.fromisoformat(pedido["fecha"]).strftime("%d/%m/%Y")
+            detalle_fecha = f"Guardado el {fecha_pedido}" if personal else f"Pedido el {fecha_pedido}"
+            if not personal:
+                entrega = pedido["fecha_prometida"]
+                detalle_fecha += " · Entrega " + (date.fromisoformat(entrega).strftime("%d/%m/%Y") if entrega else "por definir")
+            fechas.caption(detalle_fecha)
             for p, impresos, entregados in productos:
                 pid = p["id"]
-                st.write(f"**{p['nombre']}** · {p['cantidad']} unidad(es)")
-                if p["indicaciones"]:
-                    st.text(p["indicaciones"])
                 pendientes = p["cantidad"] - impresos
                 disponibles = impresos - entregados
-                estado = f"Pendientes de imprimir: {pendientes} · Impresas: {impresos}"
-                st.caption(estado if personal else f"{estado} · Entregadas: {entregados}")
-                acciones = st.columns(2)
-                acciones[0].link_button("Abrir link ↗", p["link"])
+                producto, avance, enlace, preparar = st.columns([2.8, 2.3, 0.9, 1.3], vertical_alignment="center")
+                producto.write(f"**{p['nombre']}** × {p['cantidad']}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
+                estado = f"Por imprimir {pendientes} · Impresas {impresos}"
+                avance.caption(estado if personal else f"{estado} · Entregadas {entregados}")
+                enlace.link_button("Abrir ↗", p["link"])
                 if pendientes:
-                    acciones[1].button("Preparar impresión", key=f"preparar_{pid}",
-                        on_click=preparar_producto, args=(pedido,p,pendientes))
+                    preparar.button("Preparar impresión", key=f"preparar_{pid}",
+                                    on_click=preparar_producto, args=(pedido, p, pendientes))
+                if not personal and not pedido["fecha_pago"]:
+                    for imp in sorted(p["impresiones"], key=lambda i: i["id"]):
+                        pagada = bool(imp["pago_validado"])
+                        if filtro == "Por cobrar" and pagada:
+                            continue
+                        iid = int(imp["id"])
+                        precio = int(imp["precio_venta"] or 0)
+                        linea, boton = st.columns([3, 1], vertical_alignment="center")
+                        estado_pago = ("Pagada" if pagada else "Pendiente de cobro") if precio else "Precio por definir"
+                        fecha_cobro = f" · {imp['fecha_cobro']}" if pagada and imp.get("fecha_cobro") else ""
+                        linea.caption(f"Impresión #{iid} · {formatear_clp(precio)} · {estado_pago}{fecha_cobro}")
+                        if boton.button("Desmarcar pago" if pagada else "Marcar pagada", key=f"cobro_imp_{iid}_{pagada}",
+                                        disabled=not precio and not pagada):
+                            actualizado = cambiar_pago_venta(iid, precio, pagada, vinculada=True)
+                            st.session_state["mensaje"] = "Pago actualizado." if actualizado else "La impresión cambió. Revisa su estado."
+                            st.rerun()
+                        if not precio:
+                            linea.caption(f"Asigna el monto con el ✏️ de la impresión #{iid} en Historial.")
                 if disponibles and not personal:
                     with st.expander(f"Registrar entrega · {p['nombre']}"):
                         cantidad = st.number_input("Unidades a entregar", min_value=1, max_value=disponibles,
@@ -1361,26 +1387,16 @@ def mostrar_pedidos():
                             st.text(f"{e['fecha']} · Entrega · {e['cantidad']} u.")
             if personal:
                 continue
-            st.divider()
             if pedido["fecha_pago"]:
-                st.success(f"Pagado · {formatear_clp(pedido['total'])} · {pedido['fecha_pago']}")
+                st.caption(f"✓ Pagado · {formatear_clp(pedido['total'])} · {pedido['fecha_pago']}")
             else:
-                st.write("**Pago pendiente**")
-                total = st.number_input("Total acordado ($)", min_value=1, value=pedido["total"], step=100,
-                                        key=f"precio_pedido_{n}_{pedido['total']}")
-                fecha = st.date_input("Fecha del pago", value=hoy_chile(), key=f"fecha_pago_{n}")
-                a,b = st.columns(2)
-                guardar = a.button("Guardar precio", key=f"cotizar_{n}", disabled=not total or total == pedido["total"])
-                cobrar = b.button("Marcar como pagado", key=f"cobrar_{n}", disabled=not total)
-                if guardar or cobrar:
-                    cambios = {"total": total}
-                    if cobrar:
-                        cambios["fecha_pago"] = fecha.isoformat()
-                    consulta = db_pedidos().table("pedidos_venta").update(cambios).eq("id",n).is_("fecha_pago","null")
-                    consulta = consulta.is_("total","null") if pedido["total"] is None else consulta.eq("total",pedido["total"])
-                    confirmado = consulta.execute().data
-                    st.session_state["mensaje"] = ("Pedido actualizado." if confirmado else "El pedido cambió. Revisa el valor actualizado.")
-                    st.rerun()
+                registros = [i for producto in pedido["productos_pedido"] for i in producto["impresiones"]]
+                cobrado = sum(i["precio_venta"] or 0 for i in registros if i["pago_validado"])
+                pendiente = sum(i["precio_venta"] or 0 for i in registros if not i["pago_validado"])
+                if registros:
+                    st.caption(f"Cobrado {formatear_clp(cobrado)} · Por cobrar {formatear_clp(pendiente)}")
+                if pedido["total"]:
+                    st.caption(f"Precio acordado anteriormente para el pedido: {formatear_clp(pedido['total'])}")
     if not encontrados:
         st.info("No hay pedidos en esta vista.")
 
@@ -1562,7 +1578,7 @@ def editar_impresion_desde_fila(registro):
             editar_costo_texto
         )
 
-        if vinculada:
+        if vinculada and editar_persona != "Venta":
             editar_precio_venta = 0
             editar_ganancia = 0 if editar_persona == "Todos" else -editar_costo
             if editar_persona != "Venta":
@@ -1576,7 +1592,7 @@ def editar_impresion_desde_fila(registro):
         else:
             editar_precio_venta_texto = st.text_input(
                 "Precio venta ($)", value=formatear_clp(registro["precio_venta"]),
-                key=f"editar_imp_venta_{id_impresion}",
+                key=f"editar_imp_venta_{id_impresion}", disabled=vinculada and bool(registro["pago_validado"]),
                 help="Si acordaron otro precio final, ingrésalo aquí, guarda y valida el pago en la fila de la venta.",
             )
             editar_precio_venta = parsear_clp(editar_precio_venta_texto)
@@ -2133,8 +2149,8 @@ st.caption("Control de impresiones, costos, caja y pagos")
 
 PAGINAS = [
     "➕ Nueva impresión",
-    "🧵 Inventario",
     PAGINA_PEDIDOS,
+    "🧵 Inventario",
     "📋 Historial",
     "💳 Registrar pago",
     "💰 Fondo común",
@@ -2216,6 +2232,12 @@ if pagina_activa == "➕ Nueva impresión":
                     label_visibility="collapsed",
                     key="precio_venta_inline"
                 )
+
+    if activo and activo.get("destino") == "Venta":
+        precio_venta = st.number_input("Monto de venta de esta impresión ($)", min_value=0, step=100,
+            key=f"precio_imp_{activo['solicitud']}", help="Monto de toda esta tanda, incluidas las unidades que seleccionaste.")
+        if activo.get("fecha_pago"):
+            st.caption("Este pedido ya se cobró completo. El precio queda como detalle de la impresión.")
 
     destino = st.session_state["destino"]
 
@@ -2547,7 +2569,7 @@ if pagina_activa == "➕ Nueva impresión":
             ganancia = 0 if destino_actual == "Todos" else precio_venta_actual - costo_total
             if destino_actual == "Todos":
                 st.caption(f"Costo compartido entre los cinco: {formatear_clp(costo_total / len(PERSONAS))} por persona (aprox.).")
-            if not activo:
+            if not activo or destino_actual == "Venta":
                 st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
 
             st.divider()
@@ -2715,7 +2737,9 @@ if pagina_activa == "🧵 Inventario":
             columna.write(titulo)
         for color in sorted({c for m, c in stock}):
             columnas = st.columns(anchos)
-            columnas[0].markdown(etiqueta_color(color))
+            muestra = (f'<span style="display:inline-block;width:0.9em;height:0.9em;border:1px solid #999;'
+                       f'border-radius:2px;background-color:{muestra_color(color)}"></span>')
+            columnas[0].markdown(f"{muestra} {escape(color)}", unsafe_allow_html=True)
             for columna, material in zip(columnas[1:], tipos):
                 cantidad = stock.get((material, color))
                 if cantidad is None:
@@ -3304,7 +3328,7 @@ if pagina_activa == "📊 Resumen":
     ventas_periodo = ventas_por_pedido(impresiones, pedidos)
     if fecha_inicio and fecha_fin and not ventas_periodo.empty:
         ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
-    st.caption("Los pedidos se agrupan por fecha de creación. El costo suma sus impresiones vinculadas.")
+    st.caption("Cada impresión aparece con su precio y estado de cobro. Los pedidos cobrados completos antes de este cambio conservan su registro original.")
 
     total_ventas = (
         ventas_periodo["precio_venta"].sum()
@@ -3782,10 +3806,9 @@ if pagina_activa == "📋 Historial":
 
             vinculadas = visibles["producto_pedido_id"].notna()
             if vinculadas.any():
-                pagos_productos = {p["id"]: ("Personal" if ped["destino"] != "Venta" else ("Pagado" if ped["fecha_pago"] else "Pendiente"))
-                                   for ped in pedidos_guardados(detalle=True) for p in ped["productos_pedido"]}
-                tabla_impresiones.loc[vinculadas, "pago"] = visibles.loc[vinculadas, "producto_pedido_id"].map(
-                    lambda pid: "Pedido · " + pagos_productos.get(pid, "Ver pedido"))
+                legacy = {p["id"] for ped in pedidos_guardados(detalle=True) if ped["fecha_pago"]
+                          for p in ped["productos_pedido"]}
+                tabla_impresiones.loc[visibles["producto_pedido_id"].isin(legacy), "pago"] = "Pedido · Pagado"
             tabla_impresiones.columns = [
                 "ID",
                 "Fecha",
@@ -3827,11 +3850,12 @@ if pagina_activa == "📋 Historial":
                     if pago.button(
                         "✓ Pagado · Desmarcar" if pagado else "Validar pago",
                         key=f"pago_venta_{id_venta}_{precio}_{pagado}",
+                        disabled=bool(vinculadas.loc[indice]) and not precio and not pagado,
                         help=f"{'Desmarcar' if pagado else 'Confirmar'} el cobro de {fila['Precio venta']} por {fila['Modelo']}",
                         use_container_width=True,
                     ):
                         try:
-                            actualizado = cambiar_pago_venta(id_venta, precio, pagado)
+                            actualizado = cambiar_pago_venta(id_venta, precio, pagado, vinculada=bool(vinculadas.loc[indice]))
                         except Exception:
                             st.error("No se pudo confirmar el pago. Actualiza el historial antes de reintentar.")
                         else:
