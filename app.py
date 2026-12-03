@@ -252,6 +252,19 @@ def separar_duracion(horas_decimal):
     return horas, minutos
 
 
+def cambiar_velocidad_impresion(link):
+    horas = f"nueva_imp_horas_{link}"
+    minutos = f"nueva_imp_minutos_{link}"
+    base = f"duracion_normal_{link}"
+    if st.session_state[f"modo_rapido_{link}"]:
+        normal = st.session_state[horas] * 60 + st.session_state[minutos]
+        st.session_state[base] = normal
+        duracion = max(1, round(normal / 1.66)) if normal else 0
+    else:
+        duracion = st.session_state[base]
+    st.session_state[horas], st.session_state[minutos] = divmod(duracion, 60)
+
+
 def formatear_duracion(horas_decimal):
     """Ej.: 2.9 -> '2 horas, 54 minutos'."""
     horas, minutos = separar_duracion(horas_decimal)
@@ -2384,11 +2397,12 @@ if pagina_activa == "➕ Nueva impresión":
             # ---------------------------------------------------------
             stock = stock_por_color(inventario_actual)
             version = st.session_state.get("materiales_editor_version", 0)
-            col_horas, col_minutos, col_colores, col_total = st.columns(
-                [0.55, 0.55, 2.7, 1.25],
+            col_tiempo, col_colores, col_total = st.columns(
+                [1.1, 2.7, 1.25],
                 vertical_alignment="top"
             )
 
+            col_horas, col_minutos = col_tiempo.columns(2)
             with col_horas:
                 st.caption("⏱️ Horas")
                 horas_editadas = st.number_input(
@@ -2412,15 +2426,18 @@ if pagina_activa == "➕ Nueva impresión":
                     label_visibility="collapsed"
                 )
 
-            tiempo_base = horas_editadas + minutos_editados / 60
-            rapido = st.toggle(
+            link_modelo = st.session_state["link_calculado"]
+            rapido = col_tiempo.toggle(
                 "⚡ Velocidad ridículamente rápido",
-                key=f"velocidad_rapida_{st.session_state['link_calculado']}",
-                help="Estimación al 166 % de velocidad. Puedes ajustar el tiempo base en horas y minutos.",
+                key=f"modo_rapido_{link_modelo}",
+                on_change=cambiar_velocidad_impresion,
+                args=(link_modelo,),
+                help="Estima la duración al 166 %. Puedes ajustar los minutos mostrados antes de guardar.",
             )
-            tiempo_editado = tiempo_base / 1.66 if rapido else tiempo_base
+            tiempo_editado = horas_editadas + minutos_editados / 60
             if rapido:
-                st.caption(f"Tiempo estimado para el registro y los costos: {formatear_duracion(tiempo_editado)}")
+                normal = st.session_state[f"duracion_normal_{link_modelo}"]
+                col_tiempo.caption(f"Tiempo en modo normal: {formatear_duracion(normal / 60)}")
 
             with col_colores:
                 st.caption("🧵 Colores / filamentos")
