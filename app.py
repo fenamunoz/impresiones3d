@@ -1,4 +1,3 @@
-from hashlib import sha256
 from html import escape
 import base64
 import re
@@ -295,7 +294,9 @@ def nombre_color(codigo):
     if not codigo:
         return "SIN COLOR"
 
-    codigo = codigo.strip().upper()
+    codigo = "#" + codigo.strip().upper().removeprefix("#")
+    if re.fullmatch(r"#[0-9A-F]{8}", codigo):
+        codigo = codigo[:7]
 
     if not re.match(r"^#[0-9A-F]{6}$", codigo):
         return "SIN COLOR"
@@ -339,42 +340,62 @@ def stock_por_color(inventario):
     return inventario.groupby(["material", "color"])["gramos_disponibles"].sum().to_dict()
 
 
+def familia_filamento(material):
+    return "PLA" if material in ("PLA", "PLA+") else material
+
+
+def marcar_filamento(clave, opcion):
+    st.session_state[clave] = opcion
+
+
 def elegir_filamento(stock, clave, material="", color=""):
-    tipos = sorted({m for m, c in stock}) + [GENERICO]
-    material = st.selectbox("Material", tipos, index=tipos.index(material) if material in tipos else None,
-                            placeholder="Elegir material", key=f"{clave}_tipo")
-    if not material:
-        return "", ""
-    if material == GENERICO:
-        colores = sorted(set(PALETA) | {c for m, c in stock} | ({color} if color else set()))
-        opciones = colores + ["Escribir otro color…"]
+    tipos = ["PLA", *sorted({familia_filamento(m) for m, _ in stock} - {"PLA", GENERICO}), GENERICO]
+    inicial = familia_filamento(material)
+    tipo = st.selectbox("Material", tipos, index=tipos.index(inicial) if inicial in tipos else 0,
+                        format_func=lambda t: "PLA / PLA+" if t == "PLA" else t, key=f"{clave}_tipo")
+    otro = "Escribir otro color…"
+    if tipo == GENERICO:
+        colores = sorted(set(PALETA) | {c for _, c in stock} | ({color} if color else set()))
+        opciones = [(GENERICO, c) for c in colores] + [(GENERICO, otro)]
     else:
-        opciones = sorted(c for (m, c), g in stock.items() if m == material and g > 0)
+        opciones = sorted(((m, c) for (m, c), g in stock.items() if familia_filamento(m) == tipo and g > 0),
+                          key=lambda opcion: (opcion[1], opcion[0]))
     if not opciones:
         st.caption("Material agotado. Puedes elegir Genérico para registrar el consumo.")
-        return material, ""
+        return tipo, ""
 
-    def etiqueta(c):
-        if material == GENERICO:
-            return f"**■** {c}" if c in colores else c
-        return f"**■** {c} · {stock[material, c]:,.0f} g".replace(",", ".")
-
-    grupo = "muestras_" + sha256(clave.encode()).hexdigest()[:16]
-    selector = f".st-key-{grupo} [role=radiogroup] > label"
-    reglas = [
-        f"{selector}:nth-of-type({i}) strong {{background-color:{muestra_color(c)};}}"
-        for i, c in enumerate(opciones, 1)
-    ]
-    with st.container(key=grupo):
-        estilo = (selector + " strong {display:inline-block;width:0.9em;height:0.9em;"
-                  "border:1px solid #999;border-radius:2px;color:transparent;line-height:0.9em;}")
-        st.markdown("<style>" + estilo + "".join(reglas) + "</style>", unsafe_allow_html=True)
-        elegido = st.radio("Color", opciones, format_func=etiqueta, horizontal=True,
-                           index=opciones.index(color) if color in opciones else None,
-                           key=f"{clave}_{material}_color")
-    if elegido == "Escribir otro color…":
-        elegido = st.text_input("Nombre del color", key=f"{clave}_nuevo").strip().upper()
-    return material, elegido or ""
+    seleccion = f"{clave}_{tipo}_seleccion"
+    if seleccion not in st.session_state:
+        coincidencias = [op for op in opciones if op[1] == color]
+        if not coincidencias and color:
+            coincidencias = [op for op in opciones if op[1].startswith(color + " ")]
+        if (material, color) in coincidencias:
+            st.session_state[seleccion] = (material, color)
+        elif len(coincidencias) == 1:
+            st.session_state[seleccion] = coincidencias[0]
+    actual = st.session_state.get(seleccion)
+    st.caption("Color disponible" if tipo != GENERICO else "Color utilizado")
+    for i, opcion in enumerate(opciones):
+        if i % 3 == 0:
+            columnas = st.columns(3)
+        m, c = opcion
+        with columnas[i % 3]:
+            if c == otro:
+                etiqueta = otro
+            else:
+                swatch = muestra_color(c)
+                st.markdown(f'<span style="display:inline-block;width:14px;height:14px;border:1px solid #999;'
+                            f'border-radius:2px;background:{swatch}"></span> {escape(c)}', unsafe_allow_html=True)
+                etiqueta = "Elegir" if tipo == GENERICO else f"{m} · {stock[opcion]:,.0f} g".replace(",", ".")
+            st.button(("✓ " if actual == opcion else "") + etiqueta, key=f"{seleccion}_{m}_{c}",
+                      type="primary" if actual == opcion else "secondary", help=c,
+                      on_click=marcar_filamento, args=(seleccion, opcion))
+    if actual not in opciones:
+        return tipo, ""
+    m, c = actual
+    if c == otro:
+        c = st.text_input("Nombre del color", key=f"{clave}_nuevo").strip().upper()
+    return m, c
 
 
 # =========================================================
@@ -527,7 +548,7 @@ def obtener_datos_makerworld(url):
     for filamento in instancia.get("instanceFilaments", []):
         tipo = filamento.get("type", "Desconocido").upper()
         gramos = float(filamento.get("usedG", 0) or 0)
-        codigo = filamento.get("color", "").upper()
+        codigo = str(filamento.get("color") or "").upper()
         color = nombre_color(codigo)
 
         filamentos.append({
@@ -1267,7 +1288,7 @@ def guardar_precio_fila(clave, registro, es_impresion=False):
 
 def preparar_producto(pedido, producto, pendientes):
     st.session_state["producto_activo"] = dict(id=producto["id"], pedido=pedido["id"], cliente=pedido["cliente"],
-        nombre=producto["nombre"], precio_unitario=producto.get("precio_unitario"), total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
+        nombre=producto["nombre"], indicaciones=producto.get("indicaciones") or "", precio_unitario=producto.get("precio_unitario"), total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
     st.session_state["pagina_activa"] = "➕ Nueva impresión"
     st.session_state["destino"] = pedido["destino"]
     for clave in ("resultado", "materiales_plan", "link_calculado"):
@@ -2218,6 +2239,8 @@ if pagina_activa == "➕ Nueva impresión":
     unidades = 1
     if activo:
         st.info(f"Pedido #{activo['pedido']} · {activo['cliente']} · {activo['nombre']}")
+        if activo.get("indicaciones"):
+            st.text(f"Indicaciones del pedido: {activo['indicaciones']}")
         st.button("Volver al pedido", on_click=salir_del_producto)
         unidades = st.number_input("Unidades de este producto que salen de esta impresión",
                                    min_value=1, max_value=activo["pendientes"], key=f"unidades_{activo['solicitud']}")
@@ -2289,6 +2312,11 @@ if pagina_activa == "➕ Nueva impresión":
                 st.session_state["link_calculado"] = link
 
                 plan = []
+                indicaciones = (activo or {}).get("indicaciones", "").strip()
+                solicitado = re.sub(r"^COLOR\s*:\s*", "", indicaciones.upper()).strip()
+                solicitado = {"ROSA": "ROSADO", "NARANJA": "NARANJO"}.get(solicitado, solicitado)
+                colores_inv = set(inventario_referencia["color"]) if inventario_referencia is not None and not inventario_referencia.empty else set()
+                es_color = solicitado in (set(PALETA) | colores_inv)
                 for filamento in resultado["filamentos"]:
                     material_original = str(
                         filamento.get("Material", "PLA")
@@ -2297,8 +2325,9 @@ if pagina_activa == "➕ Nueva impresión":
                         filamento.get("Color", "SIN COLOR")
                     ).upper()
                     plan.append({
-                        "Material": material_original,
-                        "Color": color_original,
+                        "Material": "PLA",
+                        "Color": (solicitado if es_color and len(resultado["filamentos"]) == 1 else
+                                  "" if indicaciones else color_original),
                         "Material original": material_original,
                         "Color original": color_original,
                         "Gramos modelo": numero_seguro(filamento.get("Gramos", 0)),
