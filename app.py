@@ -2456,6 +2456,11 @@ def seleccionar_destino(nombre):
     st.session_state["destino"] = nombre
 
 
+def elegir_receptor_pago(nombre):
+    actual = st.session_state.get("receptor_elegido")
+    st.session_state["receptor_elegido"] = None if actual == nombre else nombre
+
+
 def alternar_persona_pago(nombre):
     seleccionadas = st.session_state.get("personas_pago", [])
     seleccionadas = list(seleccionadas)
@@ -3864,8 +3869,20 @@ if pagina_activa == "💳 Registrar pago":
     destino_pago = st.radio("¿A quién le pagaste?", [FONDO, "A un integrante"], horizontal=True)
     destinatario = FONDO
     if destino_pago == "A un integrante":
-        destinatario = st.selectbox("¿Quién recibió el pago?", PERSONAS, index=None,
-                                    placeholder="Selecciona un integrante")
+        st.write("**¿Quién recibió el pago?**")
+        destinatario = st.session_state.get("receptor_elegido")
+        for columna, persona in zip(st.columns(len(PERSONAS)), PERSONAS):
+            with columna:
+                st.button(
+                    persona,
+                    type="primary" if persona == destinatario else "secondary",
+                    use_container_width=True,
+                    key=f"receptor_pago_{persona}",
+                    on_click=elegir_receptor_pago,
+                    args=(persona,)
+                )
+    else:
+        st.session_state.pop("receptor_elegido", None)
 
     if "personas_pago" not in st.session_state:
         st.session_state["personas_pago"] = ["Feña"]
