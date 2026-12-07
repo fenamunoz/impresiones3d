@@ -1338,7 +1338,6 @@ def salir_del_producto():
     st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
 
-@st.dialog("Guardar pedido o modelo", width="large")
 def nuevo_pedido():
     solicitud = st.session_state["borrador_pedido"]
     tipo = st.radio("Guardar como", ["Venta", "Para mí / el equipo"], horizontal=True)
@@ -1350,9 +1349,13 @@ def nuevo_pedido():
     productos = st.data_editor(pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")]),
         num_rows="dynamic", hide_index=True, use_container_width=True, key=f"productos_{solicitud}",
         column_config={"Cantidad": st.column_config.NumberColumn(min_value=1, step=1)})
-    if st.button("Guardar pedido", type="primary"):
+    guardar, cancelar = st.columns([1, 3])
+    if cancelar.button("Cancelar", key=f"cancelar_pedido_{solicitud}"):
+        st.session_state.pop("borrador_pedido", None)
+        st.rerun()
+    if guardar.button("Guardar pedido", type="primary", key=f"guardar_pedido_{solicitud}"):
         filas = []
-        for _, fila in productos.fillna("").iterrows():
+        for _, fila in productos.astype(object).fillna("").iterrows():
             link, nombre, nota = (str(fila[c]).strip() for c in ("Link", "Producto", "Indicaciones"))
             if not (link or nombre or nota):
                 continue
@@ -1374,6 +1377,7 @@ def nuevo_pedido():
         except Exception as exc:
             st.error(f"No se pudo confirmar el pedido. Puedes reintentar. {exc}")
             return
+        st.session_state.pop("borrador_pedido", None)
         st.session_state["mensaje"] = f"Pedido #{resultado.data} guardado."
         st.rerun()
 
@@ -1385,68 +1389,97 @@ def normalizar_link_modelo(texto):
     return link if re.fullmatch(r"https?://[^/\s]+(?:/[^\s]*)?", link, re.I) else None
 
 
-@st.dialog("Editar pedido", width="large")
-def editar_links_pedido(lista, sesion):
-    pedido = lista[0]
-    if len(lista) > 1:
-        por_numero = {x["id"]: x for x in lista}
-        def etiqueta(numero):
-            x = por_numero[numero]
-            tipo = "Pedido" if x["destino"] == "Venta" else "Guardado"
-            return f"{tipo} #{numero} · {x['fecha']} · " + ", ".join(p["nombre"] for p in x["productos_pedido"])
-        pedido = por_numero[st.selectbox("Pedido", list(por_numero), format_func=etiqueta, key=f"elegir_{sesion}")]
-    from uuid import UUID, uuid5
-    sesion = str(uuid5(UUID(sesion), str(pedido["id"])))
-    st.caption(f"Pedido #{pedido['id']} · {pedido['cliente']}")
-    productos = sorted(pedido["productos_pedido"], key=lambda p: p["id"])
-    acciones = []
-    if not pedido["fecha_pago"]:
-        acciones.append("Agregar link")
-    if productos:
-        acciones.append("Cambiar link")
-    pendientes = [p for p in productos if not p["impresiones"] and not p["entregas_pedido"]]
-    if pendientes and not pedido["fecha_pago"]:
-        acciones.append("Quitar link")
-    if not acciones:
-        st.info("Este pedido ya está cerrado.")
-        return
-    accion = st.radio("Acción", acciones, horizontal=True, key=f"accion_{sesion}")
-    producto = None
-    nombre, nota, cantidad, link = "", "", 1, None
-    if accion != "Agregar link":
-        opciones = pendientes if accion == "Quitar link" else productos
-        por_id = {p["id"]: p for p in opciones}
-        pid = st.selectbox("Producto", list(por_id), format_func=lambda i: f"{por_id[i]['nombre']} · #{i}",
-                           key=f"producto_{sesion}_{accion}")
-        producto = por_id[pid]
-    if accion == "Quitar link":
-        st.write(f"Se quitará **{producto['nombre']}** de este pedido.")
-        st.text(producto["link"])
-        boton = "Confirmar que quiero quitarlo"
-    else:
-        link = st.text_input("Link o ID de MakerWorld", value=producto["link"] if producto else "",
-                             key=f"url_{sesion}_{producto['id'] if producto else 'nuevo'}")
-        if not producto:
-            nombre = st.text_input("Nombre del producto", key=f"nombre_{sesion}")
-            cantidad = st.number_input("Cantidad", value=1, min_value=1, step=1, key=f"cantidad_{sesion}")
-            nota = st.text_input("Indicaciones", key=f"nota_{sesion}")
-        boton = "Agregar al pedido" if not producto else "Guardar link"
-    if st.button(boton, type="primary"):
-        if accion != "Quitar link":
-            link = normalizar_link_modelo(link)
-            if not link:
-                st.error("Pega un link completo o el ID numérico del modelo.")
-                return
-        try:
-            db_pedidos().rpc("editar_link_pedido", dict(p_pedido=pedido["id"],
-                p_accion={"Agregar link":"agregar", "Cambiar link":"cambiar", "Quitar link":"quitar"}[accion],
-                p_producto=producto["id"] if producto else None, p_anterior=producto["link"] if producto else None,
-                p_link=link, p_nombre=nombre.strip(), p_cantidad=cantidad, p_nota=nota.strip(),
-                p_solicitud=sesion)).execute()
-        except Exception as exc:
-            st.error(f"No se pudo confirmar el cambio. {exc}")
+def alternar_edicion_pedido(cliente):
+    estado = st.session_state
+    estado["cliente_en_edicion"] = None if estado.get("cliente_en_edicion") == cliente else cliente
+    estado["sesion_edicion"] = str(uuid4())
+    estado.pop("fila_por_quitar", None)
+    estado.pop("pedido_nuevo_producto", None)
+
+
+def aplicar_fila_pedido(pedido, accion, producto=None, link=None, nombre="", cantidad=1, nota=""):
+    if accion != "quitar":
+        link = normalizar_link_modelo(link or "")
+        if not link or (accion == "agregar" and not nombre.strip()):
+            st.error("Revisa el nombre y el link o ID de MakerWorld.")
             return
-        st.session_state["mensaje"] = "Links del pedido actualizados."
+    elif pedido["fecha_pago"] or producto["impresiones"] or producto["entregas_pedido"]:
+        st.warning("Esta fila tiene movimientos o el pedido está cerrado.")
+        return
+    datos = dict(p_pedido=pedido["id"], p_accion=accion,
+                 p_producto=producto["id"] if producto else None,
+                 p_anterior=producto["link"] if producto else None,
+                 p_link=link, p_nombre=nombre.strip(), p_cantidad=cantidad, p_nota=nota.strip())
+    # Conserva el identificador si se reintenta la misma operación tras un corte.
+    clave = ("solicitud_fila", tuple(datos.values()))
+    solicitudes = st.session_state.setdefault("solicitudes_edicion", {})
+    solicitud = solicitudes.setdefault(clave, str(uuid4()))
+    try:
+        db_pedidos().rpc("editar_link_pedido", dict(datos, p_solicitud=solicitud)).execute()
+    except Exception:
+        st.error("No se pudo confirmar el cambio. Revisa el pedido antes de volver a intentarlo.")
+        return
+    solicitudes.pop(clave, None)
+    st.session_state.pop("fila_por_quitar", None)
+    if accion == "agregar":
+        st.session_state.pop("pedido_nuevo_producto", None)
+    st.session_state["mensaje"] = {"agregar": "Producto agregado.", "cambiar": "Link actualizado.",
+                                   "quitar": "Producto eliminado."}[accion]
+    st.rerun()
+
+
+def editar_filas_pedido(pedido, productos):
+    estado = st.session_state
+    n = pedido["id"]
+    base = f"fila_{estado['sesion_edicion']}_{n}"
+    anchos = [2.4, 4, 1.2, 1]
+    for col, titulo in zip(st.columns(anchos), ("Producto", "Link o ID de MakerWorld", "", "")):
+        if titulo:
+            col.markdown(f"**{titulo}**")
+    for p, _, _ in productos:
+        pid = p["id"]
+        clave = f"{base}_{pid}"
+        producto, url, guardar, borrar = st.columns(anchos, vertical_alignment="center")
+        producto.write(f"**{p['nombre']}** × {p['cantidad']}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
+        link = url.text_input("Link del producto", value=p["link"], key=f"{clave}_url_{p['link']}",
+                              label_visibility="collapsed")
+        if guardar.button("Guardar", key=clave+"_guardar"):
+            if link.strip() != p["link"]:
+                aplicar_fila_pedido(pedido, "cambiar", p, link)
+            else:
+                st.info("El link sigue igual.")
+        bloqueada = bool(pedido["fecha_pago"] or p["impresiones"] or p["entregas_pedido"])
+        if borrar.button("🗑️", key=clave+"_borrar", disabled=bloqueada,
+                         help="Solo puedes eliminar productos sin impresiones ni entregas de pedidos abiertos." if bloqueada else "Eliminar fila"):
+            estado["fila_por_quitar"] = clave
+        if estado.get("fila_por_quitar") == clave and not bloqueada:
+            aviso, confirmar, cancelar = st.columns([4, 1.5, 1.2], vertical_alignment="center")
+            aviso.write(f"¿Eliminar {p['nombre']} de este pedido?")
+            if confirmar.button("Sí, eliminar", key=clave+"_si"):
+                aplicar_fila_pedido(pedido, "quitar", p)
+            if cancelar.button("Cancelar", key=clave+"_no"):
+                estado.pop("fila_por_quitar", None)
+                st.rerun()
+    if pedido["fecha_pago"]:
+        st.caption("Pedido cerrado. Solo se pueden modificar los links.")
+        return
+    if estado.get("pedido_nuevo_producto") != n:
+        if st.button("＋ Agregar producto", key=base+"_agregar"):
+            estado["pedido_nuevo_producto"] = n
+            estado["id_fila_nueva"] = str(uuid4())
+            st.rerun()
+        return
+    nueva = base + estado["id_fila_nueva"]
+    producto, url, unidades, indicaciones = st.columns([2.4, 3.5, 1.3, 2])
+    nombre = producto.text_input("Producto", key=nueva+"_nombre")
+    link = url.text_input("Link o ID de MakerWorld", key=nueva+"_link")
+    cantidad = unidades.number_input("Cantidad", min_value=1, value=1, step=1, key=nueva+"_cantidad")
+    nota = indicaciones.text_input("Indicaciones", key=nueva+"_nota")
+    guardar, cancelar = st.columns([1, 4])
+    if guardar.button("Guardar fila", key=nueva+"_guardar", type="primary"):
+        aplicar_fila_pedido(pedido, "agregar", link=link, nombre=nombre, cantidad=cantidad, nota=nota)
+    if cancelar.button("Cancelar", key=nueva+"_cancelar"):
+        estado.pop("pedido_nuevo_producto", None)
         st.rerun()
 
 
@@ -1468,11 +1501,14 @@ def registrar_pago_fila(imp):
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
     nuevo, tipo, estado_filtro = st.columns([1.2, 1.2, 2.4], vertical_alignment="bottom")
-    if nuevo.button("➕ Guardar pedido o modelo", type="primary"):
+    if nuevo.button("➕ Guardar pedido o modelo", type="primary", disabled=bool(st.session_state.get("borrador_pedido"))):
         st.session_state["borrador_pedido"] = str(uuid4())
-        nuevo_pedido()
     grupo = tipo.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
     filtro = estado_filtro.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
+    if st.session_state.get("borrador_pedido"):
+        with st.container(border=True):
+            st.markdown("**Nuevo pedido o modelo**")
+            nuevo_pedido()
     encontrados = 0
     persona_anterior = None
     def nombre_cliente(pedido):
@@ -1499,11 +1535,12 @@ def mostrar_pedidos():
         encontrados += 1
         n = pedido["id"]
         nombre = nombre_cliente(pedido)
+        editando = st.session_state.get("cliente_en_edicion") == nombre.casefold()
         if nombre.casefold() != persona_anterior:
-            lapiz, persona = st.columns([1, 16], vertical_alignment="center")
-            if lapiz.button("✏️", key=f"editar_persona_{n}", help="Editar pedido o agregar y cambiar links"):
-                relacionados = [pedido] + [x for x in lista_pedidos if x["id"] != n and nombre_cliente(x).casefold() == nombre.casefold()]
-                editar_links_pedido(relacionados, str(uuid4()))
+            lapiz, persona = st.columns([1.4, 14], vertical_alignment="center")
+            lapiz.button("Listo" if editando else "✏️", key=f"editar_persona_{n}",
+                         help="Salir de edición" if editando else "Editar productos y links",
+                         on_click=alternar_edicion_pedido, args=(nombre.casefold(),))
             persona.subheader(nombre)
             persona_anterior = nombre.casefold()
         with st.container(border=True):
@@ -1515,6 +1552,9 @@ def mostrar_pedidos():
                 entrega = pedido["fecha_prometida"]
                 detalle_fecha += " · Entrega " + (date.fromisoformat(entrega).strftime("%d/%m/%Y") if entrega else "por definir")
             fechas.caption(f"{titulo} #{n} · {detalle_fecha}")
+            if editando:
+                editar_filas_pedido(pedido, productos)
+                continue
             if not productos:
                 st.caption("Pedido sin productos. Usa el lápiz junto al nombre para agregar uno.")
             anchos = [3, 1.3, 1, 1.5, 1.65, 1.25]
