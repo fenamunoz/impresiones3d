@@ -1192,6 +1192,25 @@ def personas_reparto_gasto(fila):
     return [p for p in personas if p in PERSONAS]
 
 
+def filtrar_cobros_historial(datos, estado, orden):
+    filas = datos.copy()
+    ventas = filas["persona"].eq("Venta")
+    filas["estado_pago"] = "—"
+    filas.loc[ventas, "estado_pago"] = "Pendiente"
+    filas.loc[ventas & filas["pago_validado"].eq(True), "estado_pago"] = "Validado"
+    if filas["producto_pedido_id"].notna().any():
+        cobrados = {p["id"] for ped in pedidos_guardados(detalle=True) if ped["fecha_pago"]
+                    for p in ped["productos_pedido"]}
+        filas.loc[filas["producto_pedido_id"].isin(cobrados), "estado_pago"] = "Pedido · Pagado"
+    if estado == "Pendiente de pago":
+        filas = filas.loc[filas["estado_pago"].eq("Pendiente")]
+    elif estado == "Pagado":
+        filas = filas.loc[filas["estado_pago"].isin(["Validado", "Pedido · Pagado"])]
+    if orden != "Por fecha":
+        filas = filas.sort_values("id", key=pd.to_numeric, ascending=orden == "ID ascendente")
+    return filas
+
+
 def filtrar_historial(datos, tipo, persona, desde, hasta):
     if datos.empty:
         return datos
@@ -3095,9 +3114,9 @@ def mostrar_bambu():
 
 
 PAGINAS = [
+    PAGINA_BAMBU,
     "➕ Nueva impresión",
     PAGINA_PEDIDOS,
-    PAGINA_BAMBU,
     "🧵 Inventario",
     "📋 Historial",
     "💳 Registrar pago",
@@ -4748,6 +4767,13 @@ if pagina_activa == "📋 Historial":
         st.info("Elige una fecha final igual o posterior a la inicial.")
         st.stop()
     visibles = filtrar_historial(tablas[historial_activo], historial_activo, persona_filtro, desde, hasta)
+    if historial_activo == "🖨️ Impresiones":
+        cobro, orden = st.columns(2)
+        estado_cobro = cobro.selectbox("Estado de pago", ["Todos", "Pendiente de pago", "Pagado"],
+                                       key="historial_estado_cobro")
+        orden_imp = orden.selectbox("Ordenar por", ["Por fecha", "ID ascendente", "ID descendente"],
+                                    key="historial_orden_imp")
+        visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
     if visibles.empty and not tablas[historial_activo].empty:
         st.info("No hay registros que coincidan con estos filtros.")
         st.stop()
@@ -4802,17 +4828,8 @@ if pagina_activa == "📋 Historial":
                 .apply(formatear_clp)
             )
 
-            ventas = visibles["persona"].eq("Venta")
-            validadas = visibles["pago_validado"].eq(True)
-            tabla_impresiones["pago"] = "—"
-            tabla_impresiones.loc[ventas, "pago"] = "Pendiente"
-            tabla_impresiones.loc[ventas & validadas, "pago"] = "Validado"
-
+            tabla_impresiones["pago"] = visibles["estado_pago"]
             vinculadas = visibles["producto_pedido_id"].notna()
-            if vinculadas.any():
-                legacy = {p["id"] for ped in pedidos_guardados(detalle=True) if ped["fecha_pago"]
-                          for p in ped["productos_pedido"]}
-                tabla_impresiones.loc[visibles["producto_pedido_id"].isin(legacy), "pago"] = "Pedido · Pagado"
             tabla_impresiones.columns = [
                 "ID",
                 "Fecha",
