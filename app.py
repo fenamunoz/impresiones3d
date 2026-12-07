@@ -4066,16 +4066,19 @@ if pagina_activa == "📊 Resumen":
             if categoria != "Filamento / insumos":
                 st.write(f"{categoria} · {formatear_clp(monto)}")
 
-    st.write("#### Costos de producción de las ventas")
-    st.caption("El margen bruto descuenta el costo registrado de impresión. Las compras de insumos "
-               "se muestran aparte para evitar descontar dos veces el material.")
-    costos_venta = impresiones_periodo.loc[impresiones_periodo["persona"].eq("Venta")]
+    st.write("#### Costos de producción de todas las impresiones")
+    st.caption("Incluye ventas, impresiones personales y trabajos para Todos, según la fecha de impresión.")
     componentes = {"Material consumido": "costo_material", "Electricidad": "costo_electricidad",
                    "Depreciación": "costo_depreciacion", "Costo registrado": "costo_total"}
     for columna, (nombre, campo) in zip(st.columns(4), componentes.items()):
-        columna.metric(nombre, formatear_clp(pd.to_numeric(costos_venta[campo], errors="coerce").sum()))
-    st.caption("Costos según fecha de impresión. Los pedidos pagados en conjunto figuran en ventas "
-               "según fecha de pedido. El costo registrado incluye los ajustes manuales.")
+        columna.metric(nombre, formatear_clp(pd.to_numeric(impresiones_periodo[campo], errors="coerce").sum()))
+    costos_registrados = pd.to_numeric(impresiones_periodo["costo_total"], errors="coerce").fillna(0)
+    destinos = impresiones_periodo["persona"]
+    ventas_imp = destinos.eq("Venta").fillna(False)
+    comunes_imp = destinos.eq("Todos").fillna(False)
+    st.caption(f"Ventas · {formatear_clp(costos_registrados[ventas_imp].sum())}   |   "
+               f"Personales · {formatear_clp(costos_registrados[~(ventas_imp | comunes_imp)].sum())}   |   "
+               f"Todos · {formatear_clp(costos_registrados[comunes_imp].sum())}")
     st.divider()
 
     efectos_periodo = efectos_gastos_por_persona(
@@ -4443,10 +4446,18 @@ if pagina_activa == "📊 Resumen":
         if total_ventas > 0 and 0 <= cobrado <= total_ventas:
             avance = float(cobrado / total_ventas)
             st.progress(avance, text=f"{avance:.1%} cobrado de {formatear_clp(total_ventas)} vendidos")
-        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
-        detalle["Pago"] = detalle["pago_validado"].eq(True).map(
-            {True: "Cobrado", False: "Pendiente"}
+        filtro_cobro = st.segmented_control(
+            "Estado de pago", ["Todos", "Pagado", "Pendiente de pago"],
+            default="Todos", key="resumen_estado_venta"
         )
+        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
+        detalle["Pago"] = detalle["pago_validado"].eq(True).fillna(False).map(
+            {True: "Pagado", False: "Pendiente de pago"}
+        )
+        if filtro_cobro in ("Pagado", "Pendiente de pago"):
+            detalle = detalle.loc[detalle["Pago"].eq(filtro_cobro)]
+        if detalle.empty:
+            st.info("No hay ventas con ese estado en el período seleccionado.")
         st.dataframe(
             detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
             column_config={
