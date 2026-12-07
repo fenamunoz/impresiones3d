@@ -626,7 +626,7 @@ def guardar_impresion(
 
     if producto_activo:
         consumos = [dict(material=m, color=c, gramos=g) for (m,c),g in (necesidades or {}).items()]
-        respuesta = db_pedidos().rpc("imprimir_pedido_con_precio", dict(
+        respuesta = db_pedidos().rpc("imprimir_pedido_con_link", dict(
             p_solicitud=producto_activo["solicitud"], p_producto=producto_activo["id"],
             p_unidades=unidades, p_fila=fila, p_consumos=consumos)).execute()
         return int(respuesta.data)
@@ -1332,9 +1332,8 @@ def nuevo_pedido():
             link, nombre, nota = (str(fila[c]).strip() for c in ("Link", "Producto", "Indicaciones"))
             if not (link or nombre or nota):
                 continue
-            if re.fullmatch(r"[0-9]+", link):
-                link = f"https://makerworld.com/en/models/{link}"
-            if not re.match(r"^https?://[^/\s]+(?:/[^\s]*)?$", link, re.I):
+            link = normalizar_link_modelo(link)
+            if not link:
                 st.error("Cada producto necesita un link completo que empiece con https:// o http://.")
                 return
             cantidad = fila["Cantidad"] or 1
@@ -1352,6 +1351,68 @@ def nuevo_pedido():
             st.error(f"No se pudo confirmar el pedido. Puedes reintentar. {exc}")
             return
         st.session_state["mensaje"] = f"Pedido #{resultado.data} guardado."
+        st.rerun()
+
+
+def normalizar_link_modelo(texto):
+    link = texto.strip()
+    if re.fullmatch(r"[0-9]+", link):
+        return f"https://makerworld.com/en/models/{link}"
+    return link if re.fullmatch(r"https?://[^/\s]+(?:/[^\s]*)?", link, re.I) else None
+
+
+@st.dialog("Editar links", width="large")
+def editar_links_pedido(pedido, sesion):
+    st.caption(f"Pedido #{pedido['id']} · {pedido['cliente']}")
+    productos = sorted(pedido["productos_pedido"], key=lambda p: p["id"])
+    acciones = []
+    if not pedido["fecha_pago"]:
+        acciones.append("Agregar link")
+    if productos:
+        acciones.append("Cambiar link")
+    pendientes = [p for p in productos if not p["impresiones"] and not p["entregas_pedido"]]
+    if pendientes and not pedido["fecha_pago"]:
+        acciones.append("Quitar link")
+    if not acciones:
+        st.info("Este pedido ya está cerrado.")
+        return
+    accion = st.radio("Acción", acciones, horizontal=True, key=f"accion_{sesion}")
+    producto = None
+    nombre, nota, cantidad, link = "", "", 1, None
+    if accion != "Agregar link":
+        opciones = pendientes if accion == "Quitar link" else productos
+        por_id = {p["id"]: p for p in opciones}
+        pid = st.selectbox("Producto", list(por_id), format_func=lambda i: f"{por_id[i]['nombre']} · #{i}",
+                           key=f"producto_{sesion}_{accion}")
+        producto = por_id[pid]
+    if accion == "Quitar link":
+        st.write(f"Se quitará **{producto['nombre']}** de este pedido.")
+        st.text(producto["link"])
+        boton = "Confirmar que quiero quitarlo"
+    else:
+        link = st.text_input("Link o ID de MakerWorld", value=producto["link"] if producto else "",
+                             key=f"url_{sesion}_{producto['id'] if producto else 'nuevo'}")
+        if not producto:
+            nombre = st.text_input("Nombre del producto", key=f"nombre_{sesion}")
+            cantidad = st.number_input("Cantidad", value=1, min_value=1, step=1, key=f"cantidad_{sesion}")
+            nota = st.text_input("Indicaciones", key=f"nota_{sesion}")
+        boton = "Agregar al pedido" if not producto else "Guardar link"
+    if st.button(boton, type="primary"):
+        if accion != "Quitar link":
+            link = normalizar_link_modelo(link)
+            if not link:
+                st.error("Pega un link completo o el ID numérico del modelo.")
+                return
+        try:
+            db_pedidos().rpc("editar_link_pedido", dict(p_pedido=pedido["id"],
+                p_accion={"Agregar link":"agregar", "Cambiar link":"cambiar", "Quitar link":"quitar"}[accion],
+                p_producto=producto["id"] if producto else None, p_anterior=producto["link"] if producto else None,
+                p_link=link, p_nombre=nombre.strip(), p_cantidad=cantidad, p_nota=nota.strip(),
+                p_solicitud=sesion)).execute()
+        except Exception as exc:
+            st.error(f"No se pudo confirmar el cambio. {exc}")
+            return
+        st.session_state["mensaje"] = "Links del pedido actualizados."
         st.rerun()
 
 
@@ -1379,13 +1440,13 @@ def mostrar_pedidos():
             if filtro == "Por cobrar" and not any(not i["pago_validado"] for i in p["impresiones"]):
                 continue
             productos.append((p, impresos, entregados))
-        if not productos or (filtro == "Por cobrar" and pedido["fecha_pago"]):
+        if (not productos and filtro != "Todos") or (filtro == "Por cobrar" and pedido["fecha_pago"]):
             continue
         encontrados += 1
         n = pedido["id"]
         with st.container(border=True):
             titulo = "Guardado" if personal else "Pedido"
-            cabecera, fechas = st.columns([1, 2], vertical_alignment="center")
+            cabecera, fechas, editar = st.columns([1, 1.6, 0.5], vertical_alignment="center")
             cabecera.markdown(f"**{titulo} #{n} · {pedido['cliente']}**")
             fecha_pedido = date.fromisoformat(pedido["fecha"]).strftime("%d/%m/%Y")
             detalle_fecha = f"Guardado el {fecha_pedido}" if personal else f"Pedido el {fecha_pedido}"
@@ -1393,6 +1454,10 @@ def mostrar_pedidos():
                 entrega = pedido["fecha_prometida"]
                 detalle_fecha += " · Entrega " + (date.fromisoformat(entrega).strftime("%d/%m/%Y") if entrega else "por definir")
             fechas.caption(detalle_fecha)
+            if editar.button("✏️ Links", key=f"editar_links_{n}"):
+                editar_links_pedido(pedido, str(uuid4()))
+            if not productos:
+                st.caption("Pedido sin productos. Usa ✏️ Links para agregar uno.")
             for p, impresos, entregados in productos:
                 pid = p["id"]
                 pendientes = p["cantidad"] - impresos
