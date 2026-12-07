@@ -1272,13 +1272,51 @@ def db_pedidos():
 def pedidos_guardados(detalle=False):
     campos = "id,cliente,destino,fecha,fecha_prometida,total,fecha_pago"
     if detalle:
-        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,precio_unitario,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
+        campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,precio_unitario,anticipadas,fecha_anticipo,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
     filas = []
     while True:
         pagina = leer_supabase(db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499)).data
         filas.extend(pagina)
         if len(pagina) < 500:
             return filas
+
+
+def anticipos_abiertos(pedidos):
+    return sum((p.get("anticipadas") or 0) * (p.get("precio_unitario") or 0)
+               for pedido in pedidos if pedido["destino"] == "Venta" and not pedido["fecha_pago"]
+               for p in pedido["productos_pedido"])
+
+
+def saldo_pedido(pedido):
+    cobrado = anticipos_abiertos([pedido])
+    pendiente = 0
+    sin_precio = False
+    for p in pedido["productos_pedido"]:
+        restantes = p["cantidad"] - (p.get("anticipadas") or 0)
+        for i in p["impresiones"]:
+            restantes -= i["unidades_pedido"]
+            if i["pago_validado"]:
+                cobrado += i["precio_venta"] or 0
+            else:
+                pendiente += i["precio_venta"] or 0
+                sin_precio |= i["precio_venta"] is None
+        if restantes > 0:
+            pendiente += restantes * (p.get("precio_unitario") or 0)
+            sin_precio |= p.get("precio_unitario") is None
+    return cobrado, pendiente, sin_precio
+
+
+def anticipar(p, cantidad, anular=False):
+    try:
+        ok = db_pedidos().rpc("pago_anticipado_producto", dict(
+            p_id=p["id"], p_precio=int(p["precio_unitario"]), p_unidades=int(cantidad),
+            p_anular=anular)).execute().data
+    except Exception:
+        st.error("No se pudo confirmar el anticipo. Recarga y revisa el estado antes de repetirlo.")
+        return
+    st.session_state["mensaje"] = (("Anticipo desmarcado." if anular else "Anticipo registrado.")
+                                   if ok else "El producto cambió. Revisa el precio y las unidades.")
+    st.rerun()
 
 
 def ventas_por_pedido(impresiones, pedidos):
@@ -1325,7 +1363,7 @@ def guardar_precio_fila(clave, registro, es_impresion=False):
 
 def preparar_producto(pedido, producto, pendientes):
     st.session_state["producto_activo"] = dict(id=producto["id"], pedido=pedido["id"], cliente=pedido["cliente"],
-        nombre=producto["nombre"], indicaciones=producto.get("indicaciones") or "", precio_unitario=producto.get("precio_unitario"), total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
+        nombre=producto["nombre"], indicaciones=producto.get("indicaciones") or "", precio_unitario=producto.get("precio_unitario"), anticipadas=producto.get("anticipadas", 0), total=pedido["total"], fecha_pago=pedido["fecha_pago"], destino=pedido["destino"], link=producto["link"], pendientes=pendientes, solicitud=str(uuid4()))
     st.session_state["pagina_activa"] = "➕ Nueva impresión"
     st.session_state["destino"] = pedido["destino"]
     for clave in ("resultado", "materiales_plan", "link_calculado"):
@@ -1499,7 +1537,7 @@ def aplicar_fila_pedido(pedido, accion, producto=None, link=None, nombre="", can
         if not link or (accion == "agregar" and not nombre.strip()):
             st.error("Revisa el nombre y el link o ID de MakerWorld.")
             return
-    elif pedido["fecha_pago"] or producto["impresiones"] or producto["entregas_pedido"]:
+    elif pedido["fecha_pago"] or producto.get("anticipadas") or producto["impresiones"] or producto["entregas_pedido"]:
         st.warning("Esta fila tiene movimientos o el pedido está cerrado.")
         return
     datos = dict(p_pedido=pedido["id"], p_accion=accion,
@@ -1544,7 +1582,7 @@ def editar_filas_pedido(pedido, productos):
                 aplicar_fila_pedido(pedido, "cambiar", p, link)
             else:
                 st.info("El link sigue igual.")
-        bloqueada = bool(pedido["fecha_pago"] or p["impresiones"] or p["entregas_pedido"])
+        bloqueada = bool(pedido["fecha_pago"] or p.get("anticipadas") or p["impresiones"] or p["entregas_pedido"])
         if borrar.button("🗑️", key=clave+"_borrar", disabled=bloqueada,
                          help="Solo puedes eliminar productos sin impresiones ni entregas de pedidos abiertos." if bloqueada else "Eliminar fila"):
             estado["fila_por_quitar"] = clave
@@ -1628,7 +1666,7 @@ def mostrar_pedidos():
                 continue
             if filtro == "Por entregar" and entregados >= impresos:
                 continue
-            if filtro == "Por cobrar" and not any(not i["pago_validado"] for i in p["impresiones"]):
+            if filtro == "Por cobrar" and impresos + p.get("anticipadas", 0) >= p["cantidad"] and not any(not i["pago_validado"] for i in p["impresiones"]):
                 continue
             productos.append((p, impresos, entregados))
         if (not productos and filtro != "Todos") or (filtro == "Por cobrar" and pedido["fecha_pago"]):
@@ -1673,7 +1711,8 @@ def mostrar_pedidos():
                 pendientes = total - impresos
                 disponibles = impresos - entregados
                 filas = p["impresiones"]
-                pagadas = sum(i["unidades_pedido"] for i in filas if i["pago_validado"])
+                anticipadas = p.get("anticipadas", 0)
+                pagadas = anticipadas + sum(i["unidades_pedido"] for i in filas if i["pago_validado"])
                 producto, importe, avance, entrega_col, pago_col, opciones = st.columns(anchos, vertical_alignment="center")
                 producto.write(f"**{p['nombre']}** × {total}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
                 def progreso(cantidad):
@@ -1691,7 +1730,17 @@ def mostrar_pedidos():
                     else:
                         entrega_col.write(progreso(entregados))
                     por_pagar = [i for i in filas if not i["pago_validado"]]
-                    if pedido["fecha_pago"] or not por_pagar:
+                    if pendientes and not anticipadas and not pedido["fecha_pago"]:
+                        if p.get("precio_unitario"):
+                            monto_anticipo = formatear_clp(pendientes * p["precio_unitario"])
+                            if pago_col.button(f"✓ Confirmar {monto_anticipo}", key=f"ant_{pid}_{pendientes}_{p['precio_unitario']}",
+                                               help=f"Confirmar pago anticipado de {pendientes} unidad(es) sin imprimir"):
+                                anticipar(p, pendientes)
+                        else:
+                            pago_col.caption("Falta precio" if p.get("precio_unitario") is None else "Sin cargo")
+                    if pendientes and not anticipadas and not por_pagar and not pedido["fecha_pago"]:
+                        pass
+                    elif pedido["fecha_pago"] or not por_pagar:
                         pago_col.write(progreso(total if pedido["fecha_pago"] else pagadas))
                     elif len(por_pagar) == 1 and por_pagar[0]["precio_venta"]:
                         imp_pago = por_pagar[0]
@@ -1721,7 +1770,11 @@ def mostrar_pedidos():
                     st.markdown(f"**{p['nombre']}**")
                     st.link_button("Abrir modelo ↗", p["link"])
                     if pendientes:
-                        if not personal and not pedido["fecha_pago"]:
+                        if anticipadas:
+                            st.caption(f"Pago anticipado · {anticipadas} u. · {p.get('fecha_anticipo')}")
+                            if st.button("Desmarcar anticipo", key=f"anular_ant_{pid}_{anticipadas}"):
+                                anticipar(p, anticipadas, True)
+                        elif not personal and not pedido["fecha_pago"]:
                             clave_precio = f"unitario_{pid}_{p.get('precio_unitario')}"
                             st.number_input("Precio por unidad pendiente ($)", min_value=0, step=100, value=p.get("precio_unitario"),
                                             key=clave_precio, on_change=guardar_precio_fila, args=(clave_precio, p),
@@ -1768,11 +1821,9 @@ def mostrar_pedidos():
             if pedido["fecha_pago"]:
                 st.caption(f"✓ Pagado · {formatear_clp(pedido['total'])} · {pedido['fecha_pago']}")
             else:
-                registros = [i for producto in pedido["productos_pedido"] for i in producto["impresiones"]]
-                cobrado = sum(i["precio_venta"] or 0 for i in registros if i["pago_validado"])
-                pendiente = sum(i["precio_venta"] or 0 for i in registros if not i["pago_validado"])
-                if registros:
-                    st.caption(f"Cobrado {formatear_clp(cobrado)} · Por cobrar {formatear_clp(pendiente)}")
+                cobrado, pendiente, sin_precio = saldo_pedido(pedido)
+                st.caption(f"Cobrado {formatear_clp(cobrado)} · Por cobrar {formatear_clp(pendiente)}" +
+                           (" · Hay precios por definir" if sin_precio else ""))
     if not encontrados:
         st.info("No hay pedidos en esta vista.")
 
@@ -1792,8 +1843,8 @@ def calcular_saldo_caja(impresiones_df=None, pagos_df=None, gastos_df=None, pedi
 
     pagos_totales = pagos_df.loc[pagos_df["destinatario"] == FONDO, "monto"].sum()
 
-    pedidos = pedidos_guardados() if pedidos is None else pedidos
-    ventas_totales = total_ventas_cobradas(impresiones_df) + sum(p["total"] for p in pedidos if p["fecha_pago"])
+    pedidos = pedidos_guardados(detalle=True) if pedidos is None else pedidos
+    ventas_totales = total_ventas_cobradas(impresiones_df) + anticipos_abiertos(pedidos) + sum(p["total"] for p in pedidos if p["fecha_pago"])
 
     egresos_caja = (
         gastos_df[
@@ -2567,7 +2618,7 @@ if pagina_activa == "➕ Nueva impresión":
             st.text(f"Indicaciones del pedido: {activo['indicaciones']}")
         st.button("Volver al pedido", on_click=salir_del_producto)
         unidades = st.number_input("Unidades de este producto que salen de esta impresión",
-                                   min_value=1, max_value=activo["pendientes"], key=f"unidades_{activo['solicitud']}")
+                                   min_value=1, max_value=activo.get("anticipadas") or activo["pendientes"], key=f"unidades_{activo['solicitud']}")
         st.caption("Ingresa el tiempo y los gramos totales de esta tanda.")
     link = st.text_input(
         value=activo["link"] if activo else "", disabled=bool(activo),
@@ -2614,7 +2665,9 @@ if pagina_activa == "➕ Nueva impresión":
     if activo and activo.get("destino") == "Venta":
         precio_venta = st.number_input("Monto de venta de esta impresión ($)", min_value=0, step=100,
             value=int(activo.get("precio_unitario") or 0) * unidades,
-            key=f"precio_imp_{activo['solicitud']}_{unidades}", help="Monto de toda esta tanda, incluidas las unidades que seleccionaste.")
+            disabled=bool(activo.get("anticipadas")), key=f"precio_imp_{activo['solicitud']}_{unidades}", help="Monto de toda esta tanda, incluidas las unidades que seleccionaste.")
+        if activo.get("anticipadas"):
+            st.caption("Pago anticipado. Esta tanda quedará pagada automáticamente.")
         if activo.get("fecha_pago"):
             st.caption("Este pedido ya se cobró completo. El precio queda como detalle de la impresión.")
 
@@ -3215,7 +3268,7 @@ if pagina_activa == "📊 Resumen":
     # -----------------------------------------------------
 
     pedidos = pedidos_guardados(detalle=True)
-    ingresos_ventas_totales = total_ventas_cobradas(impresiones) + sum(p["total"] for p in pedidos if p["fecha_pago"])
+    ingresos_ventas_totales = total_ventas_cobradas(impresiones) + anticipos_abiertos(pedidos) + sum(p["total"] for p in pedidos if p["fecha_pago"])
 
     saldo_caja = calcular_saldo_caja(impresiones, pagos, gastos, pedidos)
 
@@ -3714,6 +3767,14 @@ if pagina_activa == "📊 Resumen":
 
     st.write("### 🛍️ Ventas")
 
+    anticipos = [dict(Cliente=ped["cliente"], Producto=p["nombre"], Fecha=p["fecha_anticipo"],
+                      Monto=p["anticipadas"] * p["precio_unitario"])
+                 for ped in pedidos for p in ped["productos_pedido"] if p.get("anticipadas")
+                 and (not fecha_inicio or not fecha_fin or fecha_inicio <= date.fromisoformat(p["fecha_anticipo"]) <= fecha_fin)]
+    if anticipos:
+        st.write("**Anticipos por imprimir · " + formatear_clp(sum(x["Monto"] for x in anticipos)) + "**")
+        st.caption("Ya incluidos en caja. Se incorporan a las ventas al imprimir.")
+        st.dataframe(pd.DataFrame(anticipos), hide_index=True)
     ventas_periodo = ventas_por_pedido(impresiones, pedidos)
     if fecha_inicio and fecha_fin and not ventas_periodo.empty:
         ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
