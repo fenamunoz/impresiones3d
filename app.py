@@ -454,14 +454,43 @@ CONFIG_DEFAULT = {
 }
 
 
+def leer_supabase(consulta, en_operacion=False):
+    import logging
+    import time
+    import httpx
+    from postgrest.exceptions import APIError
+
+    for intento, espera in enumerate((1, 2, 4, None), 1):
+        try:
+            return consulta.execute()
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
+                APIError) as error:
+            codigo = str(getattr(error, "code", "red"))
+            if isinstance(error, APIError) and codigo not in {
+                "408", "429", "500", "502", "503", "504", "520", "522", "524",
+                "PGRST000", "PGRST001", "PGRST002", "PGRST003"
+            }:
+                raise
+            logging.getLogger(__name__).warning(
+                "Lectura Supabase fallida, intento %d/4 (%s)", intento, codigo)
+            if espera is None:
+                if en_operacion:
+                    raise
+                st.warning("No pudimos cargar los datos después de 4 intentos. "
+                           "Espera unos segundos y vuelve a cargar la página. "
+                           "Si estabas guardando algo, revisa el historial antes de repetirlo.")
+                st.stop()
+                raise
+            time.sleep(espera)
+
+
 def cargar_configuracion():
     config = CONFIG_DEFAULT.copy()
 
     respuesta = (
-        conectar_db()
+        leer_supabase(conectar_db()
         .table("configuracion")
-        .select("clave,valor")
-        .execute()
+        .select("clave,valor"))
     )
 
     for fila in (respuesta.data or []):
@@ -700,12 +729,11 @@ def eliminar_impresion(registro_id):
 
 def cargar_inventario():
     respuesta = (
-        conectar_db()
+        leer_supabase(conectar_db()
         .table("inventario_filamento")
         .select("*")
         .order("fecha_compra", desc=False)
-        .order("id", desc=False)
-        .execute()
+        .order("id", desc=False))
     )
 
     columnas = [
@@ -732,12 +760,11 @@ def precio_promedio_compras(inventario, hasta):
 
 def cargar_movimientos_inventario(limite=300):
     respuesta = (
-        conectar_db()
+        leer_supabase(conectar_db()
         .table("movimientos_inventario")
         .select("*")
         .order("id", desc=True)
-        .limit(limite)
-        .execute()
+        .limit(limite))
     )
     columnas = [
         "id", "fecha", "tipo", "inventario_id", "impresion_id",
@@ -931,12 +958,11 @@ def descontar_inventario(necesidades, impresion_id):
 
 def devolver_stock_impresion(impresion_id):
     respuesta = (
-        conectar_db()
+        leer_supabase(conectar_db()
         .table("movimientos_inventario")
         .select("*")
         .eq("impresion_id", int(impresion_id))
-        .eq("tipo", "impresion")
-        .execute()
+        .eq("tipo", "impresion"))
     )
 
     movimientos = respuesta.data or []
@@ -947,11 +973,10 @@ def devolver_stock_impresion(impresion_id):
             continue
 
         lote_resp = (
-            conectar_db()
+            leer_supabase(conectar_db()
             .table("inventario_filamento")
             .select("gramos_disponibles")
-            .eq("id", int(inventario_id))
-            .execute()
+            .eq("id", int(inventario_id)), en_operacion=True)
         )
         if not lote_resp.data:
             continue
@@ -1089,12 +1114,11 @@ def eliminar_gasto(registro_id):
 
 def _dataframe_supabase(tabla, columnas):
     respuesta = (
-        conectar_db()
+        leer_supabase(conectar_db()
         .table(tabla)
         .select("*")
         .order("fecha", desc=True)
-        .order("id", desc=True)
-        .execute()
+        .order("id", desc=True))
     )
 
     datos = respuesta.data or []
@@ -1251,7 +1275,7 @@ def pedidos_guardados(detalle=False):
         campos += ",productos_pedido(id,nombre,link,indicaciones,cantidad,precio_unitario,impresiones(id,fecha,modelo,unidades_pedido,costo_total,precio_venta,pago_validado,fecha_cobro),entregas_pedido(fecha,cantidad))"
     filas = []
     while True:
-        pagina = db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499).execute().data
+        pagina = leer_supabase(db_pedidos().table("pedidos_venta").select(campos).order("id", desc=True).range(len(filas), len(filas)+499)).data
         filas.extend(pagina)
         if len(pagina) < 500:
             return filas
@@ -1361,8 +1385,18 @@ def normalizar_link_modelo(texto):
     return link if re.fullmatch(r"https?://[^/\s]+(?:/[^\s]*)?", link, re.I) else None
 
 
-@st.dialog("Editar links", width="large")
-def editar_links_pedido(pedido, sesion):
+@st.dialog("Editar pedido", width="large")
+def editar_links_pedido(lista, sesion):
+    pedido = lista[0]
+    if len(lista) > 1:
+        por_numero = {x["id"]: x for x in lista}
+        def etiqueta(numero):
+            x = por_numero[numero]
+            tipo = "Pedido" if x["destino"] == "Venta" else "Guardado"
+            return f"{tipo} #{numero} · {x['fecha']} · " + ", ".join(p["nombre"] for p in x["productos_pedido"])
+        pedido = por_numero[st.selectbox("Pedido", list(por_numero), format_func=etiqueta, key=f"elegir_{sesion}")]
+    from uuid import UUID, uuid5
+    sesion = str(uuid5(UUID(sesion), str(pedido["id"])))
     st.caption(f"Pedido #{pedido['id']} · {pedido['cliente']}")
     productos = sorted(pedido["productos_pedido"], key=lambda p: p["id"])
     acciones = []
@@ -1416,6 +1450,21 @@ def editar_links_pedido(pedido, sesion):
         st.rerun()
 
 
+def registrar_entrega_fila(pid, entregados, cantidad, fecha):
+    clave = f"operacion_entrega_{pid}_{entregados}"
+    solicitud = st.session_state.setdefault(clave, str(uuid4()))
+    db_pedidos().rpc("entregar_producto_pedido", dict(p_solicitud=solicitud,
+        p_producto=pid, p_unidades=cantidad, p_fecha=fecha.isoformat())).execute()
+    st.session_state["mensaje"] = "Entrega registrada."
+    st.rerun()
+
+
+def registrar_pago_fila(imp):
+    actualizado = cambiar_pago_venta(imp["id"], imp["precio_venta"], False, vinculada=True)
+    st.session_state["mensaje"] = "Pago actualizado." if actualizado else "La impresión cambió. Revisa su estado."
+    st.rerun()
+
+
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
     nuevo, tipo, estado_filtro = st.columns([1.2, 1.2, 2.4], vertical_alignment="bottom")
@@ -1425,7 +1474,12 @@ def mostrar_pedidos():
     grupo = tipo.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
     filtro = estado_filtro.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
     encontrados = 0
-    for pedido in pedidos_guardados(detalle=True):
+    persona_anterior = None
+    def nombre_cliente(pedido):
+        return str(pedido.get("cliente") or pedido["destino"]).strip() or "Sin nombre"
+
+    lista_pedidos = pedidos_guardados(detalle=True)
+    for pedido in sorted(lista_pedidos, key=lambda x: nombre_cliente(x).casefold()):
         personal = pedido["destino"] != "Venta"
         if (personal and (grupo == "Ventas" or filtro in ("Por entregar", "Por cobrar"))) or (not personal and grupo == "Para mí / el equipo"):
             continue
@@ -1444,77 +1498,125 @@ def mostrar_pedidos():
             continue
         encontrados += 1
         n = pedido["id"]
+        nombre = nombre_cliente(pedido)
+        if nombre.casefold() != persona_anterior:
+            lapiz, persona = st.columns([1, 16], vertical_alignment="center")
+            if lapiz.button("✏️", key=f"editar_persona_{n}", help="Editar pedido o agregar y cambiar links"):
+                relacionados = [pedido] + [x for x in lista_pedidos if x["id"] != n and nombre_cliente(x).casefold() == nombre.casefold()]
+                editar_links_pedido(relacionados, str(uuid4()))
+            persona.subheader(nombre)
+            persona_anterior = nombre.casefold()
         with st.container(border=True):
             titulo = "Guardado" if personal else "Pedido"
-            cabecera, fechas, editar = st.columns([1, 1.6, 0.5], vertical_alignment="center")
-            cabecera.markdown(f"**{titulo} #{n} · {pedido['cliente']}**")
+            fechas = st
             fecha_pedido = date.fromisoformat(pedido["fecha"]).strftime("%d/%m/%Y")
             detalle_fecha = f"Guardado el {fecha_pedido}" if personal else f"Pedido el {fecha_pedido}"
             if not personal:
                 entrega = pedido["fecha_prometida"]
                 detalle_fecha += " · Entrega " + (date.fromisoformat(entrega).strftime("%d/%m/%Y") if entrega else "por definir")
-            fechas.caption(detalle_fecha)
-            if editar.button("✏️ Links", key=f"editar_links_{n}"):
-                editar_links_pedido(pedido, str(uuid4()))
+            fechas.caption(f"{titulo} #{n} · {detalle_fecha}")
             if not productos:
-                st.caption("Pedido sin productos. Usa ✏️ Links para agregar uno.")
+                st.caption("Pedido sin productos. Usa el lápiz junto al nombre para agregar uno.")
+            anchos = [3, 1.3, 1, 1.5, 1.65, 1.25]
+            if productos:
+                for col, titulo_col in zip(st.columns(anchos), ("Producto", "Precio", "Impreso", "Entregado", "Pagado", "Acciones")):
+                    col.markdown(f"**{titulo_col}**")
             for p, impresos, entregados in productos:
                 pid = p["id"]
-                pendientes = p["cantidad"] - impresos
+                total = p["cantidad"]
+                pendientes = total - impresos
                 disponibles = impresos - entregados
-                if personal or pedido["fecha_pago"]:
-                    producto, avance, enlace, preparar = st.columns([2.8, 2.3, 0.9, 1.3], vertical_alignment="center")
+                filas = p["impresiones"]
+                pagadas = sum(i["unidades_pedido"] for i in filas if i["pago_validado"])
+                producto, importe, avance, entrega_col, pago_col, opciones = st.columns(anchos, vertical_alignment="center")
+                producto.write(f"**{p['nombre']}** × {total}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
+                def progreso(cantidad):
+                    return "✅" if cantidad == total else (f"{cantidad}/{total}" if total > 1 else "Pendiente")
+                avance.write(progreso(impresos))
+                if personal:
+                    entrega_col.write("—")
+                    pago_col.write("—")
                 else:
-                    producto, importe, avance, enlace, preparar = st.columns([2.2, 1.2, 2, 0.8, 1.3], vertical_alignment="center")
-                    clave_precio = f"unitario_{pid}_{p.get('precio_unitario')}"
-                    importe.number_input("Precio por unidad ($)", min_value=0, step=100, value=p.get("precio_unitario"),
-                                         key=clave_precio, on_change=guardar_precio_fila, args=(clave_precio, p),
-                                         disabled=not pendientes, placeholder="Por definir")
-                producto.write(f"**{p['nombre']}** × {p['cantidad']}" + (f" · {p['indicaciones']}" if p['indicaciones'] else ""))
-                estado = f"Por imprimir {pendientes} · Impresas {impresos}"
-                avance.caption(estado if personal else f"{estado} · Entregadas {entregados}")
-                enlace.link_button("Abrir ↗", p["link"])
-                if pendientes:
-                    preparar.button("Preparar impresión", key=f"preparar_{pid}",
-                                    on_click=preparar_producto, args=(pedido, p, pendientes))
-                if not personal and not pedido["fecha_pago"]:
-                    for imp in sorted(p["impresiones"], key=lambda i: i["id"]):
-                        pagada = bool(imp["pago_validado"])
-                        if filtro == "Por cobrar" and pagada:
-                            continue
-                        iid = int(imp["id"])
-                        precio = int(imp["precio_venta"] or 0)
-                        linea, importe_imp, boton = st.columns([2, 1, 1], vertical_alignment="center")
-                        estado_pago = ("Pagada" if pagada else "Pendiente de cobro") if precio else "Precio por definir"
-                        fecha_cobro = f" · {imp['fecha_cobro']}" if pagada and imp.get("fecha_cobro") else ""
-                        linea.caption(f"Impresión #{iid} · {estado_pago}{fecha_cobro}")
-                        clave_imp = f"importe_imp_{iid}_{precio}_{pagada}"
-                        importe_imp.number_input("Monto impresión ($)", value=precio, min_value=0, step=100,
-                                                 key=clave_imp, disabled=pagada, on_change=guardar_precio_fila,
-                                                 args=(clave_imp, imp, True))
-                        if boton.button("Desmarcar pago" if pagada else "Marcar pagada", key=f"cobro_imp_{iid}_{pagada}",
-                                        disabled=not precio and not pagada):
-                            actualizado = cambiar_pago_venta(iid, precio, pagada, vinculada=True)
-                            st.session_state["mensaje"] = "Pago actualizado." if actualizado else "La impresión cambió. Revisa su estado."
-                            st.rerun()
-                if disponibles and not personal:
-                    with st.expander(f"Registrar entrega · {p['nombre']}"):
-                        cantidad = st.number_input("Unidades a entregar", min_value=1, max_value=disponibles,
-                                                   value=disponibles, key=f"entrega_{pid}_{entregados}")
-                        fecha = st.date_input("Fecha de entrega", value=hoy_chile(), key=f"fecha_entrega_{pid}")
-                        if st.button("Confirmar entrega", key=f"entregar_{pid}"):
-                            clave = f"operacion_entrega_{pid}_{entregados}"
-                            solicitud = st.session_state.setdefault(clave, str(uuid4()))
-                            db_pedidos().rpc("entregar_producto_pedido", dict(p_solicitud=solicitud,
-                                p_producto=pid,p_unidades=cantidad,p_fecha=fecha.isoformat())).execute()
-                            st.session_state["mensaje"] = "Entrega registrada."
-                            st.rerun()
-                if impresos:
-                    with st.expander(f"Ver impresiones y entregas · {p['nombre']}"):
-                        for i in p["impresiones"]:
-                            st.text(f"{i['fecha']} · Impresión #{i['id']} · {i['modelo']} · {i['unidades_pedido']} u.")
-                        for e in p["entregas_pedido"]:
-                            st.text(f"{e['fecha']} · Entrega · {e['cantidad']} u.")
+                    if disponibles > 0:
+                        etiqueta = "Entregar" if total == 1 else f"Entregar {disponibles} · {entregados}/{total}"
+                        if entrega_col.button(etiqueta, key=f"rapido_ent_{pid}_{entregados}_{impresos}",
+                                              help="Registra hoy todas las unidades impresas pendientes. Para una entrega parcial usa Gestionar."):
+                            registrar_entrega_fila(pid, entregados, disponibles, hoy_chile())
+                    else:
+                        entrega_col.write(progreso(entregados))
+                    por_pagar = [i for i in filas if not i["pago_validado"]]
+                    if pedido["fecha_pago"] or not por_pagar:
+                        pago_col.write(progreso(total if pedido["fecha_pago"] else pagadas))
+                    elif len(por_pagar) == 1 and por_pagar[0]["precio_venta"]:
+                        imp_pago = por_pagar[0]
+                        texto = "Confirmar" if total == 1 else f"Confirmar · {pagadas}/{total}"
+                        if pago_col.button("✓ " + texto, key=f"rapido_pago_{imp_pago['id']}_{imp_pago['precio_venta']}",
+                                           help="Registrar pago de " + formatear_clp(imp_pago["precio_venta"])):
+                            registrar_pago_fila(imp_pago)
+                    elif len(por_pagar) > 1:
+                        with pago_col.popover(f"Cobros · {pagadas}/{total}"):
+                            for item in por_pagar:
+                                label = formatear_clp(item["precio_venta"]) if item["precio_venta"] else "Falta precio"
+                                if st.button(f"Confirmar #{item['id']} · {label}", key=f"rapido_pago_{item['id']}_{item['precio_venta']}",
+                                             disabled=not item["precio_venta"]):
+                                    registrar_pago_fila(item)
+                    else:
+                        pago_col.caption("Falta precio")
+                if personal:
+                    importe.write("—")
+                elif pedido["fecha_pago"]:
+                    importe.write(formatear_clp(pedido["total"]) if len(pedido["productos_pedido"]) == 1 else "Pago global")
+                elif (pendientes and p.get("precio_unitario") is None) or any(not i["precio_venta"] for i in filas):
+                    importe.write("Por definir")
+                else:
+                    monto = sum(i["precio_venta"] for i in filas) + pendientes * (p.get("precio_unitario") or 0)
+                    importe.write(formatear_clp(monto))
+                with opciones.popover("Gestionar"):
+                    st.markdown(f"**{p['nombre']}**")
+                    st.link_button("Abrir modelo ↗", p["link"])
+                    if pendientes:
+                        if not personal and not pedido["fecha_pago"]:
+                            clave_precio = f"unitario_{pid}_{p.get('precio_unitario')}"
+                            st.number_input("Precio por unidad pendiente ($)", min_value=0, step=100, value=p.get("precio_unitario"),
+                                            key=clave_precio, on_change=guardar_precio_fila, args=(clave_precio, p),
+                                            placeholder="Por definir")
+                        st.button("Preparar impresión", key=f"preparar_{pid}",
+                                  on_click=preparar_producto, args=(pedido, p, pendientes))
+                    if not personal and not pedido["fecha_pago"]:
+                        for imp in sorted(p["impresiones"], key=lambda i: i["id"]):
+                            pagada = bool(imp["pago_validado"])
+                            if filtro == "Por cobrar" and pagada:
+                                continue
+                            iid = int(imp["id"])
+                            precio = int(imp["precio_venta"] or 0)
+                            linea = importe_imp = boton = st
+                            estado_pago = ("Pagada" if pagada else "Pendiente de cobro") if precio else "Precio por definir"
+                            fecha_cobro = f" · {imp['fecha_cobro']}" if pagada and imp.get("fecha_cobro") else ""
+                            linea.caption(f"Impresión #{iid} · {estado_pago}{fecha_cobro}")
+                            clave_imp = f"importe_imp_{iid}_{precio}_{pagada}"
+                            importe_imp.number_input("Monto impresión ($)", value=precio, min_value=0, step=100,
+                                                     key=clave_imp, disabled=pagada, on_change=guardar_precio_fila,
+                                                     args=(clave_imp, imp, True))
+                            if boton.button("Desmarcar pago" if pagada else "Marcar pagada", key=f"cobro_imp_{iid}_{pagada}",
+                                            disabled=not precio and not pagada):
+                                actualizado = cambiar_pago_venta(iid, precio, pagada, vinculada=True)
+                                st.session_state["mensaje"] = "Pago actualizado." if actualizado else "La impresión cambió. Revisa su estado."
+                                st.rerun()
+                    if disponibles and not personal:
+                        with st.container():
+                            st.markdown("**Registrar entrega**")
+                            cantidad = st.number_input("Unidades a entregar", min_value=1, max_value=disponibles,
+                                                       value=disponibles, key=f"entrega_{pid}_{entregados}")
+                            fecha = st.date_input("Fecha de entrega", value=hoy_chile(), key=f"fecha_entrega_{pid}")
+                            if st.button("Confirmar entrega", key=f"entregar_{pid}"):
+                                registrar_entrega_fila(pid, entregados, cantidad, fecha)
+                    if impresos:
+                        with st.container():
+                            st.markdown("**Historial**")
+                            for i in p["impresiones"]:
+                                st.text(f"{i['fecha']} · Impresión #{i['id']} · {i['modelo']} · {i['unidades_pedido']} u.")
+                            for e in p["entregas_pedido"]:
+                                st.text(f"{e['fecha']} · Entrega · {e['cantidad']} u.")
             if personal:
                 continue
             if pedido["fecha_pago"]:
@@ -1525,8 +1627,6 @@ def mostrar_pedidos():
                 pendiente = sum(i["precio_venta"] or 0 for i in registros if not i["pago_validado"])
                 if registros:
                     st.caption(f"Cobrado {formatear_clp(cobrado)} · Por cobrar {formatear_clp(pendiente)}")
-                if pedido["total"]:
-                    st.caption(f"Precio acordado anteriormente para el pedido: {formatear_clp(pedido['total'])}")
     if not encontrados:
         st.info("No hay pedidos en esta vista.")
 
