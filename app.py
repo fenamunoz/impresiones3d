@@ -2626,6 +2626,70 @@ def cruzar_bambu(tareas, registros, vinculos):
     return resultado
 
 
+def ordenar_impresiones_bambu(tarea, registros, sugerida):
+    fechas = {fecha_bambu(tarea.get(campo)) for campo in ("startTime", "endTime")} - {None}
+    peso = numero_seguro(tarea.get("weight"))
+
+    def prioridad(registro):
+        try:
+            fecha = date.fromisoformat(str(registro["fecha"])[:10])
+        except ValueError:
+            fecha = None
+        dias = min((abs((fecha - otra).days) for otra in fechas), default=float("inf")) if fecha else float("inf")
+        diferencia = abs(numero_seguro(registro["gramos"]) - peso)
+        return (registro["id"] != sugerida, dias, diferencia, -registro["id"])
+
+    return sorted(registros, key=prioridad)
+
+
+def etiqueta_impresion_bambu(registro):
+    return (f"#{registro['id']} · {registro['modelo'] or 'Sin nombre'} · "
+            f"{registro['persona'] or 'Sin destinatario'} · {registro['fecha'] or 'Sin fecha'} · "
+            f"{numero_seguro(registro['gramos']):g} g")
+
+
+def vincular_impresion_bambu(db, tarea, libres, sugerida):
+    clave = str(tarea["id"])
+    if not libres:
+        st.info("No hay impresiones disponibles para vincular.")
+        return
+    orden = ordenar_impresiones_bambu(tarea, libres.values(), sugerida)
+    if sugerida in libres:
+        st.caption(f"Coincidencia por enlace: {etiqueta_impresion_bambu(libres[sugerida])}")
+    elegido = st.selectbox(
+        "Impresión del historial", [r["id"] for r in orden],
+        index=None, key=f"hist_{clave}", placeholder="Busca por modelo, persona o número",
+        format_func=lambda i: etiqueta_impresion_bambu(libres[i]),
+    )
+    st.caption("El vínculo conserva el registro y su consumo original.")
+    if st.button("Confirmar vínculo", key=f"fijar_{clave}", type="primary", disabled=elegido is None):
+        try:
+            db.table("bambu_vinculos").insert({"tarea": clave, "impresion": elegido}).execute()
+        except Exception:
+            st.error("No se pudo guardar el vínculo. Actualiza el historial para revisar si el trabajo o la impresión ya están vinculados.")
+        else:
+            st.session_state.pop("bambu_gestionar", None)
+            st.session_state["aviso_bambu"] = f"Trabajo vinculado a la impresión #{elegido}."
+            st.rerun()
+
+
+def desvincular_impresion_bambu(db, clave, registro_id):
+    st.caption(f"La impresión #{registro_id} seguirá en el historial con sus costos y consumo. El trabajo de Bambu volverá a revisión.")
+    if st.button("Confirmar desvinculación", key=f"desvincular_{clave}"):
+        try:
+            respuesta = (db.table("bambu_vinculos").delete()
+                         .eq("tarea", clave).eq("impresion", registro_id).execute())
+        except Exception:
+            st.error("No se pudo quitar el vínculo. Actualiza el historial y vuelve a revisar.")
+        else:
+            st.session_state.pop("bambu_gestionar", None)
+            st.session_state["aviso_bambu"] = (
+                f"Se quitó el vínculo con la impresión #{registro_id}." if respuesta.data
+                else "El vínculo ya cambió. Revisa el estado actual."
+            )
+            st.rerun()
+
+
 def pagina_nube(cursor):
     from urllib.parse import urlencode
     parametros = {"limit":100}
@@ -2683,13 +2747,13 @@ def leer_archivo_bambu(db):
     tareas = []
     ultimo = None
     while True:
-        consulta = db.table("bambu_historial").select("tarea,datos").order("tarea").limit(500)
+        consulta = db.table("bambu_historial").select("tarea,datos,descartada").order("tarea").limit(500)
         if ultimo is not None:
             consulta = consulta.gt("tarea",ultimo)
         pagina = leer_supabase(consulta).data
         if not pagina:
             break
-        tareas.extend(r["datos"] for r in pagina)
+        tareas.extend(dict(r["datos"], descartada=r["descartada"]) for r in pagina)
         ultimo = pagina[-1]["tarea"]
     return sorted(tareas,key=lambda t:str(t.get("startTime") or ""),reverse=True)
 
@@ -2771,16 +2835,18 @@ def mostrar_bambu():
     else:
         st.info("Configura BAMBU_TOKEN para sincronizar. Se muestra el historial guardado.")
     try:
-        tareas = leer_archivo_bambu(db)
+        archivo = leer_archivo_bambu(db)
+        descartadas = [t for t in archivo if t["descartada"]]
+        tareas = [t for t in archivo if not t["descartada"]]
         vinculos = {}
         while True:
             inicio = len(vinculos)
             pagina = leer_supabase(db.table("bambu_vinculos").select("tarea,impresion").order("tarea").range(inicio,inicio+499)).data
-            vinculos.update({r["tarea"]:r["impresion"] for r in pagina})
+            vinculos.update({str(r["tarea"]): int(r["impresion"]) for r in pagina})
             if len(pagina)<500 or len(vinculos)==inicio:
                 break
     except Exception:
-        st.error("Revisa que bambu_historial.sql esté instalado en Supabase.")
+        st.error("Revisa que bambu_descartes.sql esté instalado en Supabase.")
         return
     registros = []
     while True:
@@ -2792,7 +2858,9 @@ def mostrar_bambu():
             break
     pedidos = pedidos_guardados(detalle=True)
     asociados = cruzar_bambu(tareas,registros,vinculos)
-    libres = {int(r["id"]):r for r in registros if r["id"] not in asociados.values()}
+    por_id = {r["id"]: r for r in registros}
+    vinculadas = set(vinculos.values())
+    libres = {i: r for i, r in por_id.items() if i not in vinculadas}
     opciones = {}
     for ped in pedidos:
         for p in ped["productos_pedido"]:
@@ -2810,11 +2878,19 @@ def mostrar_bambu():
                 conocidos[clave] = pid
                 disponibles.remove(pid)
                 break
-    pendientes = [t for t in tareas if str(t["id"]) not in asociados and str(t["id"]) not in conocidos]
-    vista = st.radio("Mostrar",["Pendientes de registrar","Todas"],horizontal=True,key="vista_bambu")
-    st.caption(f"{len(pendientes)} pendientes de {len(tareas)} trabajos guardados · Horario de Chile · Estimación de Bambu")
-    if conocidos:
-        st.info(f"{len(conocidos)} trabajos coinciden con links de pedidos. Revisa el consumo en Todas.")
+    pendientes = [t for t in tareas if str(t["id"]) not in vinculos]
+    coincidencias = [t for t in pendientes if str(t["id"]) in asociados]
+    vistas = {
+        "Pendientes de registrar": pendientes,
+        "Coincidencias por revisar": coincidencias,
+        "Vinculadas": [t for t in tareas if str(t["id"]) in vinculos],
+        "Todas": tareas,
+        "Descartadas": descartadas,
+    }
+    vista = st.radio("Mostrar", list(vistas), horizontal=True, key="vista_bambu")
+    st.caption(f"{len(pendientes)} pendientes · {len(coincidencias)} con coincidencia por revisar · Horario de Chile")
+    if aviso := st.session_state.pop("aviso_bambu", None):
+        st.success(aviso)
     inicio, fin, situacion, buscar = st.columns([1,1,1.3,1.7])
     desde = inicio.date_input("Desde",value=None,format="DD/MM/YYYY",key="bam_desde")
     hasta = fin.date_input("Hasta",value=None,format="DD/MM/YYYY",key="bam_hasta")
@@ -2823,59 +2899,115 @@ def mostrar_bambu():
     if desde and hasta and desde>hasta:
         st.warning("La fecha inicial debe ser anterior o igual a la final.")
         return
-    visibles = filtrar_bambu(tareas if vista=="Todas" else pendientes,desde,hasta,estado_filtro,modelo)
+    restaurar = vista=="Descartadas"
+    visibles = filtrar_bambu(vistas[vista], desde, hasta, estado_filtro, modelo)
+    if aviso := st.session_state.pop("aviso_descartes",None):
+        st.success(aviso)
     if not visibles:
         st.info("Sin trabajos para esta selección.")
         return
     paginas = (len(visibles)+24)//25
     pagina = st.selectbox("Página",range(1,paginas+1),format_func=lambda x:f"{x} de {paginas} · {len(visibles)} trabajos") if paginas>1 else 1
-    for t in visibles[(pagina-1)*25:pagina*25]:
+    filas = visibles[(pagina-1)*25:pagina*25]
+    estado_ui = st.session_state
+    version = estado_ui.get("version_descartes",0)
+    prefijo = f"lote_bam_{version}_{vista}_{pagina}_"
+    def marcar_filas(valor):
+        for fila in filas:
+            estado_ui[prefijo+str(fila["id"])] = valor
+    seleccion = [str(t["id"]) for t in filas if estado_ui.get(prefijo+str(t["id"]))]
+    accion_lote = "Recuperar" if restaurar else "Descartar"
+    todo, limpiar, aplicar = st.columns([1,1,2])
+    todo.button("Seleccionar página",on_click=marcar_filas,args=(True,))
+    limpiar.button("Limpiar selección",on_click=marcar_filas,args=(False,))
+    if aplicar.button(f"{accion_lote} selección ({len(seleccion)})",disabled=not seleccion):
+        estado_ui["confirmar_bam"] = (restaurar, seleccion)
+    def confirmar_fila(clave):
+        estado_ui["confirmar_bam"] = (restaurar, [clave])
+    solicitud = estado_ui.get("confirmar_bam")
+    if solicitud:
+        recuperar, ids = solicitud
+        elegidas = [t for t in filas if str(t["id"]) in ids]
+        if recuperar!=restaurar or len(elegidas)!=len(ids):
+            estado_ui.pop("confirmar_bam",None)
+        else:
+            with st.container(border=True):
+                st.write(f"**¿{accion_lote.lower().capitalize()} estos trabajos para todo el equipo?**")
+                for fila in elegidas:
+                    st.text(f"{fila.get('startTime')} · {fila.get('title')} · Placa {fila.get('plateIndex')}")
+                si, cancelar = st.columns(2)
+                if cancelar.button("Cancelar",key="cancelar_bam"):
+                    estado_ui.pop("confirmar_bam",None)
+                    st.rerun()
+                if si.button("Confirmar recuperación" if restaurar else "Confirmar descarte",type="primary",key="ok_bam"):
+                    try:
+                        db.table("bambu_historial").update({"descartada":not restaurar}).in_("tarea",ids).execute()
+                    except Exception:
+                        st.error("No se pudo confirmar el cambio. Actualiza el historial para revisar.")
+                    else:
+                        estado_ui.pop("confirmar_bam",None)
+                        estado_ui["version_descartes"] = version+1
+                        estado_ui["aviso_descartes"] = ("Trabajos recuperados" if restaurar else "Trabajos descartados")+f" · {len(ids)}"
+                        st.rerun()
+            return
+    for t in filas:
         k = str(t["id"])
         d = str(t.get("designId"))
         fecha = fecha_bambu(t.get("startTime"))
         estado = estado_bambu(t)
         with st.container(border=True):
-            info,accion = st.columns([4,1.5],vertical_alignment="center")
+            check,info,accion,boton = st.columns([0.45,4,1.5,1.1],vertical_alignment="center")
+            check.checkbox(f"Seleccionar {k}",key=prefijo+k,label_visibility="collapsed")
+            boton.button("Recuperar" if restaurar else "🗑️",key="descartar_"+k,help=accion_lote,
+                         on_click=confirmar_fila,args=(k,))
             info.write(f"**{t.get('title') or 'Sin título'}** · Placa {t.get('plateIndex')}")
             info.caption(f"{fecha or '—'} · {estado} · {t.get('weight')} g · {formatear_duracion(numero_seguro(t.get('costTime'))/3600)}")
-            if k in asociados:
-                accion.write(("✅ Vinculada" if k in vinculos else "🔗 Coincidencia manual")+f" · #{asociados[k]}")
-            elif k in conocidos:
-                op = opciones[conocidos[k]]
-                accion.button(f"Pedido #{op[0]['id']} · Revisar", key="conocido_"+k,on_click=preparar_bambu,args=(t,op))
-                info.caption("Link conocido · Consumo por registrar")
+            if restaurar:
+                continue
+            registro_id = vinculos.get(k)
+            sugerida = asociados.get(k) if registro_id is None else None
+            gestionar = estado_ui.get("bambu_gestionar") == k
+            if registro_id is not None:
+                registro = por_id.get(registro_id)
+                info.caption(f"Vinculada a {etiqueta_impresion_bambu(registro)}" if registro else f"Vinculada a #{registro_id}")
+                etiqueta = "Cerrar" if gestionar else "Quitar vínculo"
             else:
-                accion.button("Asignar",key="asignar_"+k,on_click=preparar_bambu,args=(t,None))
-            with st.expander("Revisar registro o pedido"):
+                if sugerida is not None:
+                    info.caption(f"Coincidencia por enlace · #{sugerida} por revisar")
+                elif k in conocidos:
+                    info.caption(f"Pedido #{opciones[conocidos[k]][0]['id']} · Link conocido")
+                etiqueta = "Cerrar" if gestionar else "Vincular existente"
+            if accion.button(etiqueta, key=f"gestionar_{k}"):
+                if gestionar:
+                    estado_ui.pop("bambu_gestionar", None)
+                else:
+                    estado_ui["bambu_gestionar"] = k
+                st.rerun()
+
+            if gestionar:
+                if registro_id is None:
+                    vincular_impresion_bambu(db, t, libres, sugerida)
+                else:
+                    desvincular_impresion_bambu(db, k, registro_id)
+            if registro_id is not None:
+                continue
+            with st.expander("Registrar como impresión nueva"):
                 if d.isdigit() and int(d)>0:
-                    st.link_button("Abrir en MakerWorld","https://makerworld.com/en/models/"+d)
-                if k in vinculos:
-                    st.caption("Trabajo vinculado a una impresión guardada.")
-                    continue
+                    st.link_button("Abrir en MakerWorld", "https://makerworld.com/en/models/"+d)
+                if sugerida is not None:
+                    st.caption("Si este trabajo fue una repetición, puedes guardarlo como otra impresión.")
                 if k in conocidos:
-                    st.button("Asignar por separado",key="separar_"+k,on_click=preparar_bambu,args=(t,None))
-                if k in asociados:
-                    st.caption("Coincidencia por enlace. Confírmala para fijar la asociación o registra otra impresión si es una repetición.")
-                    st.button("Registrar como repetición",key="repetir_"+k,on_click=preparar_bambu,args=(t,None))
-                ids = ([asociados[k]] if k in asociados else [])+list(libres)
-                if ids:
-                    por_id = {int(r["id"]):r for r in registros}
-                    elegido = st.selectbox("Vincular con el historial sin descontar material",ids,
-                        index=0 if k in asociados else None,key="hist_"+k,
-                        format_func=lambda i:f"#{i} · {por_id[i]['fecha']} · {por_id[i]['modelo']} · {por_id[i]['persona']}")
-                    if st.button("Confirmar vínculo",key="fijar_"+k,disabled=elegido is None):
-                        try:
-                            db.table("bambu_vinculos").insert(dict(tarea=k,impresion=elegido)).execute()
-                        except Exception:
-                            st.error("Revisa si el trabajo o la impresión ya tienen un vínculo.")
-                        else:
-                            st.rerun()
+                    opcion = opciones[conocidos[k]]
+                    st.button(f"Pedido #{opcion[0]['id']} · Revisar", key=f"conocido_{k}",
+                              on_click=preparar_bambu, args=(t, opcion))
+                st.button("Registrar por separado", key=f"nueva_{k}", on_click=preparar_bambu, args=(t,None))
                 if opciones:
-                    orden = sorted(opciones,key=lambda i:id_diseno(opciones[i][1]["link"])!=d)
-                    pid = st.selectbox("Pedido pendiente",orden,index=None,key="ped_"+k,
+                    orden = sorted(opciones, key=lambda i: id_diseno(opciones[i][1]["link"]) != d)
+                    pid = st.selectbox("Pedido pendiente", orden, index=None, key=f"ped_{k}",
                         format_func=lambda i:f"#{opciones[i][0]['id']} · {opciones[i][0]['cliente']} · {opciones[i][1]['nombre']} · fila {i}")
                     if pid is not None:
-                        st.button("Preparar para este pedido",key="usar_"+k,on_click=preparar_bambu,args=(t,opciones[pid]))
+                        st.button("Preparar para este pedido", key=f"usar_{k}", on_click=preparar_bambu, args=(t,opciones[pid]))
+
 
 
 PAGINAS = [
