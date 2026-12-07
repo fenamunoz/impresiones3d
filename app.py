@@ -1338,13 +1338,85 @@ def salir_del_producto():
     st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
 
-def nuevo_pedido():
+def clave_cliente(texto):
+    return " ".join(str(texto or "").casefold().split())
+
+
+def pedido_completo(pedido):
+    productos = pedido["productos_pedido"]
+    for p in productos:
+        if sum(i["unidades_pedido"] for i in p["impresiones"]) < p["cantidad"]:
+            return False
+        if pedido["destino"] == "Venta":
+            if sum(e["cantidad"] for e in p["entregas_pedido"]) < p["cantidad"]:
+                return False
+            if not pedido["fecha_pago"] and any(not i["pago_validado"] for i in p["impresiones"]):
+                return False
+    return bool(productos)
+
+
+def orden_pedido(p):
+    return (pedido_completo(p), clave_cliente(p.get("cliente") or p["destino"]), -p["id"])
+
+
+def completar_ampliacion():
+    estado = st.session_state
+    lote = estado["ampliacion_pedido"]
+    n = lote["pedido"]
+    while lote["filas"]:
+        fila, solicitud = lote["filas"][0]
+        try:
+            db_pedidos().rpc("editar_link_pedido", dict(p_pedido=n, p_accion="agregar",
+                p_producto=None, p_anterior=None, p_link=fila["link"], p_nombre=fila["nombre"],
+                p_cantidad=fila["cantidad"], p_nota=fila["indicaciones"], p_solicitud=solicitud)).execute()
+        except Exception:
+            st.warning(f"Pedido #{n} · {lote['hechas']} filas confirmadas. No se pudo confirmar la siguiente. Revisa el pedido antes de reintentar.")
+            return
+        lote["filas"].pop(0)
+        lote["hechas"] += 1
+    estado.pop("ampliacion_pedido", None)
+    estado.pop("borrador_pedido", None)
+    estado["mensaje"] = f"Pedido #{n} actualizado. Se agregaron {lote['hechas']} productos."
+    st.rerun()
+
+
+def nuevo_pedido(lista_pedidos):
+    lote = st.session_state.get("ampliacion_pedido")
+    if lote:
+        st.info(f"Pedido #{lote['pedido']} · {lote['hechas']} filas confirmadas. Faltan por confirmar " +
+                ", ".join(f["nombre"] for f, _ in lote["filas"]))
+        if st.button("Reintentar filas pendientes"):
+            completar_ampliacion()
+        if st.button("Cerrar sin continuar", help="Los productos ya guardados permanecen en el pedido."):
+            st.session_state.pop("ampliacion_pedido", None)
+            st.session_state.pop("borrador_pedido", None)
+            st.rerun()
+        return
     solicitud = st.session_state["borrador_pedido"]
     tipo = st.radio("Guardar como", ["Venta", "Para mí / el equipo"], horizontal=True)
     personal = tipo != "Venta"
     destino = st.selectbox("¿Para quién?", PERSONAS + ["Todos"]) if personal else "Venta"
     cliente = destino if personal else st.text_input("Nombre del cliente", key=f"cliente_{solicitud}")
-    fecha = None if personal else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
+    coincidencias = {p["id"]: p for p in lista_pedidos if p["destino"] == destino
+                     and clave_cliente(cliente) and clave_cliente(p["cliente"]) == clave_cliente(cliente)}
+    anteriores = {n: p for n, p in coincidencias.items() if not p["fecha_pago"]}
+    elegido = None
+    if anteriores:
+        def opcion(n):
+            if n == 0:
+                return "Crear un pedido nuevo"
+            p = anteriores[n]
+            estado = "Completo" if pedido_completo(p) else "Pendiente"
+            resumen = ", ".join(x["nombre"] for x in p["productos_pedido"]) or "Sin productos"
+            return f"Agregar al #{n} · {p['cliente']} · {p['fecha']} · {estado} · {resumen}"
+        elegido = st.radio("Ya hay pedidos con este nombre. ¿Dónde guardamos los productos?",
+                           [0, *anteriores], format_func=opcion,
+                           key=f"destino_{solicitud}_{destino}_{clave_cliente(cliente)}")
+    if len(anteriores) < len(coincidencias):
+        st.caption("Los pedidos antiguos cerrados con un pago global no admiten filas nuevas.")
+    if elegido:
+        st.caption("Se conservan las fechas y los pagos del pedido anterior. Agrega solo los productos nuevos.")
+    fecha = None if personal or elegido else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
     st.caption("Pega un link o escribe el ID numérico del modelo de MakerWorld por fila. Puedes dejar la cantidad vacía si es una unidad.")
     productos = st.data_editor(pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")]),
         num_rows="dynamic", hide_index=True, use_container_width=True, key=f"productos_{solicitud}",
@@ -1353,7 +1425,7 @@ def nuevo_pedido():
     if cancelar.button("Cancelar", key=f"cancelar_pedido_{solicitud}"):
         st.session_state.pop("borrador_pedido", None)
         st.rerun()
-    if guardar.button("Guardar pedido", type="primary", key=f"guardar_pedido_{solicitud}"):
+    if guardar.button(f"Agregar al #{elegido}" if elegido else "Guardar pedido", type="primary", key=f"guardar_pedido_{solicitud}"):
         filas = []
         for _, fila in productos.astype(object).fillna("").iterrows():
             link, nombre, nota = (str(fila[c]).strip() for c in ("Link", "Producto", "Indicaciones"))
@@ -1370,6 +1442,12 @@ def nuevo_pedido():
             filas.append(dict(link=link, nombre=nombre or f"Producto {len(filas)+1}", indicaciones=nota, cantidad=int(cantidad)))
         if not cliente.strip() or not filas:
             st.error("Escribe el nombre del cliente y agrega al menos un link.")
+            return
+        if elegido:
+            st.session_state["ampliacion_pedido"] = dict(pedido=elegido, hechas=0,
+                filas=[(fila, str(uuid4())) for fila in filas])
+            completar_ampliacion()
+            st.rerun()
             return
         try:
             resultado = db_pedidos().rpc("crear_pedido_venta", dict(p_solicitud=solicitud, p_cliente=cliente.strip(), p_destino=destino,
@@ -1505,17 +1583,17 @@ def mostrar_pedidos():
         st.session_state["borrador_pedido"] = str(uuid4())
     grupo = tipo.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
     filtro = estado_filtro.radio("Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True)
+    lista_pedidos = pedidos_guardados(detalle=True)
     if st.session_state.get("borrador_pedido"):
         with st.container(border=True):
             st.markdown("**Nuevo pedido o modelo**")
-            nuevo_pedido()
+            nuevo_pedido(lista_pedidos)
     encontrados = 0
     persona_anterior = None
     def nombre_cliente(pedido):
         return str(pedido.get("cliente") or pedido["destino"]).strip() or "Sin nombre"
 
-    lista_pedidos = pedidos_guardados(detalle=True)
-    for pedido in sorted(lista_pedidos, key=lambda x: nombre_cliente(x).casefold()):
+    for pedido in sorted(lista_pedidos, key=orden_pedido):
         personal = pedido["destino"] != "Venta"
         if (personal and (grupo == "Ventas" or filtro in ("Por entregar", "Por cobrar"))) or (not personal and grupo == "Para mí / el equipo"):
             continue
@@ -1535,14 +1613,19 @@ def mostrar_pedidos():
         encontrados += 1
         n = pedido["id"]
         nombre = nombre_cliente(pedido)
-        editando = st.session_state.get("cliente_en_edicion") == nombre.casefold()
-        if nombre.casefold() != persona_anterior:
+        completo = pedido_completo(pedido)
+        grupo_cliente = (completo, clave_cliente(nombre))
+        editando = st.session_state.get("cliente_en_edicion") == grupo_cliente
+        if grupo_cliente != persona_anterior:
+            if completo and (persona_anterior is None or not persona_anterior[0]):
+                st.divider()
+                st.markdown("### ✅ Completados")
             lapiz, persona = st.columns([1.4, 14], vertical_alignment="center")
             lapiz.button("Listo" if editando else "✏️", key=f"editar_persona_{n}",
                          help="Salir de edición" if editando else "Editar productos y links",
-                         on_click=alternar_edicion_pedido, args=(nombre.casefold(),))
+                         on_click=alternar_edicion_pedido, args=(grupo_cliente,))
             persona.subheader(nombre)
-            persona_anterior = nombre.casefold()
+            persona_anterior = grupo_cliente
         with st.container(border=True):
             titulo = "Guardado" if personal else "Pedido"
             fechas = st
