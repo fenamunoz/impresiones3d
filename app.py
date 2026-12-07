@@ -2603,7 +2603,34 @@ def fecha_bambu(valor):
         return None
 
 
-def cruzar_bambu(tareas, registros, vinculos):
+def saldos_placas(archivo, registros, vinculos):
+    from collections import Counter
+    pesos = {str(t["id"]): numero_seguro(t.get("weight")) for t in archivo}
+    cantidades = Counter(vinculos.values())
+    saldos = {r["id"]: numero_seguro(r["gramos"]) if r.get("gramos") is not None else None
+              for r in registros}
+    for clave, i in vinculos.items():
+        peso = pesos.get(clave)
+        if saldos.get(i) is None or not peso or peso < 0:
+            saldos[i] = None
+        else:
+            saldos[i] = round(saldos[i] - peso, 4)
+    return cantidades, saldos
+
+
+def resumen_placas(i, cantidades, saldos):
+    n = cantidades[i]
+    saldo = saldos[i]
+    if saldo is None:
+        texto = "saldo desconocido"
+    elif saldo < 0:
+        texto = f"{abs(saldo):.2f} g de exceso"
+    else:
+        texto = f"{saldo:.2f} g disponibles"
+    return f"{n} placa{'s' if n != 1 else ''} · {texto}"
+
+
+def cruzar_bambu(tareas, registros, vinculos, saldos):
     from collections import defaultdict
 
     def nombre(texto):
@@ -2629,17 +2656,33 @@ def cruzar_bambu(tareas, registros, vinculos):
                 por_nombre[nombre(t["title"])][registro["id"]] = registro
 
     resultado = dict(vinculos)
+    # Reservas temporales para evitar sugerir el mismo saldo a varias placas.
+    disponibles = saldos.copy()
+    pendientes = []
     for t in tareas:
         clave = str(t["id"])
         if clave in vinculos:
             continue
-        candidatos = por_diseno.get(str(t.get("designId"))) or por_nombre.get(nombre(t.get("title")))
-        if candidatos:
-            resultado[clave] = ordenar_impresiones_bambu(t, candidatos.values())[0]["id"]
+        candidatos = {**por_nombre.get(nombre(t.get("title")), {}),
+                      **por_diseno.get(str(t.get("designId")), {})}
+        peso = numero_seguro(t.get("weight"))
+        exacta = any(saldos[i] is not None and abs(saldos[i] - peso) <= 0.5 for i in candidatos)
+        prioridad = (str(t.get("status")) != "2", not exacta, -peso, clave)
+        pendientes.append((prioridad, t, candidatos))
+
+    for _, t, candidatos in sorted(pendientes, key=lambda fila: fila[0]):
+        peso = numero_seguro(t.get("weight"))
+        aptos = [r for i, r in candidatos.items() if disponibles[i] is not None
+                 and disponibles[i] > 0 and disponibles[i] + 0.5 >= peso]
+        if aptos:
+            elegido = ordenar_impresiones_bambu(t, aptos, disponibles)[0]["id"]
+            resultado[str(t["id"])] = elegido
+            if str(t.get("status")) == "2":
+                disponibles[elegido] = round(disponibles[elegido] - peso, 4)
     return resultado
 
 
-def ordenar_impresiones_bambu(tarea, registros):
+def ordenar_impresiones_bambu(tarea, registros, saldos):
     fechas = {fecha_bambu(tarea.get(campo)) for campo in ("startTime", "endTime")} - {None}
     peso = numero_seguro(tarea.get("weight"))
 
@@ -2649,14 +2692,18 @@ def ordenar_impresiones_bambu(tarea, registros):
         except ValueError:
             fecha = None
         dias = min((abs((fecha - otra).days) for otra in fechas), default=float("inf")) if fecha else float("inf")
-        diferencia = abs(numero_seguro(registro["gramos"]) - peso)
-        return (dias, diferencia, -registro["id"])
+        saldo = saldos[registro["id"]]
+        cabe = saldo is not None and saldo > 0 and saldo + 0.5 >= peso
+        diferencia = abs(saldo - peso) if saldo is not None and peso else float("inf")
+        mismo = bool(id_diseno(registro["link"]) == str(tarea.get("designId")))
+        return (not cabe, not mismo, diferencia, dias, -registro["id"])
 
     return sorted(registros, key=prioridad)
 
 
-def etiqueta_impresion_bambu(registro):
-    return (f"#{registro['id']} · {registro['modelo'] or 'Sin nombre'} · "
+def etiqueta_impresion_bambu(registro, cantidades, saldos):
+    return (f"#{registro['id']} · {resumen_placas(registro['id'], cantidades, saldos)} · "
+            f"{registro['modelo'] or 'Sin nombre'} · "
             f"{registro['persona'] or 'Sin destinatario'} · {registro['fecha'] or 'Sin fecha'} · "
             f"{numero_seguro(registro['gramos']):g} g")
 
@@ -2685,14 +2732,14 @@ def editar_placa(clave, modo):
     st.session_state["editar_placa"] = (clave, modo)
 
 
-def mostrar_registro_placa(columna, registro, cantidad):
+def mostrar_registro_placa(columna, registro, cantidades, saldos):
     titulo = escape(str(registro["modelo"] or "Sin nombre"))
     diseno = id_diseno(registro["link"])
     if diseno and int(diseno):
         titulo = f"[{titulo}](https://makerworld.com/en/models/{diseno})"
     columna.markdown(f"**#{registro['id']} · {titulo}**")
     columna.caption(f"{registro['persona']} · {registro['fecha']} · {numero_seguro(registro['gramos']):g} g · "
-                    f"{cantidad} placa{'s' if cantidad != 1 else ''} vinculada{'s' if cantidad != 1 else ''}")
+                    + resumen_placas(registro["id"], cantidades, saldos))
 
 
 def pagina_nube(cursor):
@@ -2862,10 +2909,9 @@ def mostrar_bambu():
         if len(bloque) < 500:
             break
     pedidos = pedidos_guardados(detalle=True)
-    asociados = cruzar_bambu(tareas,registros,vinculos)
+    cantidades, saldos = saldos_placas(archivo, registros, vinculos)
+    asociados = cruzar_bambu(tareas, registros, vinculos, saldos)
     por_id = {r["id"]: r for r in registros}
-    from collections import Counter
-    cantidades = Counter(vinculos.values())
     opciones = {}
     for ped in pedidos:
         for p in ped["productos_pedido"]:
@@ -2987,7 +3033,7 @@ def mostrar_bambu():
             modo = estado_ui.get("editar_placa")
             if actual is not None:
                 if actual in por_id:
-                    mostrar_registro_placa(destino, por_id[actual], cantidades[actual])
+                    mostrar_registro_placa(destino, por_id[actual], cantidades, saldos)
                 else:
                     destino.write(f"Vinculada a #{actual}")
                 if not restaurar:
@@ -3003,14 +3049,14 @@ def mostrar_bambu():
             elegido = asociados.get(k)
             pedido = conocidos.get(k)
             if modo == (k, "buscar"):
-                opciones_fila = [("imp", r["id"]) for r in ordenar_impresiones_bambu(t, registros)]
+                opciones_fila = [("imp", r["id"]) for r in ordenar_impresiones_bambu(t, registros, saldos)]
                 opciones_fila.extend(("ped", i) for i in opciones)
                 def etiqueta(opcion):
                     tipo, i = opcion
                     if tipo == "imp":
-                        return etiqueta_impresion_bambu(por_id[i])
+                        return etiqueta_impresion_bambu(por_id[i], cantidades, saldos)
                     ped, producto, _ = opciones[i]
-                    return f"Pedido #{ped['id']} · {ped['cliente']} · {producto['nombre']} · fila {i}"
+                    return f"Pedido #{ped['id']} · {opciones[i][2]} u. pendientes · {ped['cliente']} · {producto['nombre']} · fila {i}"
                 seleccion_fila = destino.selectbox("Impresión o pedido", opciones_fila, index=None,
                     key=f"buscar_{k}", format_func=etiqueta, label_visibility="collapsed",
                     placeholder="Buscar impresión o pedido")
@@ -3019,12 +3065,15 @@ def mostrar_bambu():
                     tipo, valor = seleccion_fila
                     if tipo == "imp":
                         elegido = valor
+                        saldo = saldos[elegido]
+                        if saldo is not None and numero_seguro(t.get("weight")) > saldo + 0.5:
+                            destino.caption("🔴 Esta placa supera los gramos disponibles.")
                     else:
                         pedido = valor
                 cambiar.button("Volver", key=f"volver_{k}", on_click=editar_placa, args=(None, None))
             else:
                 if elegido is not None:
-                    mostrar_registro_placa(destino, por_id[elegido], cantidades[elegido])
+                    mostrar_registro_placa(destino, por_id[elegido], cantidades, saldos)
                 elif pedido is not None:
                     ped, producto, _ = opciones[pedido]
                     destino.write(f"Pedido #{ped['id']} · {producto['nombre']}")
