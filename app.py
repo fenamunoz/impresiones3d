@@ -634,7 +634,7 @@ def guardar_impresion(
     costo_total,
     precio_venta,
     ganancia,
-    producto_activo=None, unidades=1, necesidades=None
+    producto_activo=None, unidades=1, necesidades=None, tarea_bambu=None
 ):
     fila = {
         "fecha": fecha,
@@ -653,6 +653,12 @@ def guardar_impresion(
         "ganancia": _a_float(ganancia)
     }
 
+    if tarea_bambu:
+        consumos = [dict(material=m,color=c,gramos=float(g)) for (m,c),g in (necesidades or {}).items()]
+        respuesta = db_pedidos().rpc("registrar_bambu",dict(p_tarea=tarea_bambu,
+            p_producto=producto_activo["id"] if producto_activo else None,
+            p_unidades=unidades,p_fila=fila,p_consumos=consumos)).execute()
+        return int(respuesta.data)
     if producto_activo:
         consumos = [dict(material=m, color=c, gramos=g) for (m,c),g in (necesidades or {}).items()]
         respuesta = db_pedidos().rpc("imprimir_pedido_con_link", dict(
@@ -2579,9 +2585,303 @@ st.caption("Control de impresiones, costos, caja y pagos")
 # NAVEGACIÓN
 # =========================================================
 
+PAGINA_BAMBU = "🖨️ Bambu Lab"
+
+
+def id_diseno(link):
+    texto = str(link).strip()
+    if texto.isdigit():
+        return texto
+    match = re.search(r"makerworld\.com/(?:[\w-]+/)?models?/(\d+)", texto, re.I)
+    return match[1] if match else None
+
+
+def fecha_bambu(valor):
+    try:
+        return pd.to_datetime(valor, utc=True).tz_convert("America/Santiago").date() if valor else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def cruzar_bambu(tareas, registros, vinculos):
+    usados = set(vinculos.values())
+    candidatos = []
+    for t in tareas:
+        clave = str(t["id"])
+        if clave in vinculos:
+            continue
+        fechas = {fecha_bambu(t.get(k)) for k in ("startTime", "endTime")} - {None}
+        for r in registros:
+            if r["id"] in usados or id_diseno(r["link"]) != str(t.get("designId")):
+                continue
+            fecha = fecha_bambu(str(r["fecha"])[:10]+"T12:00:00Z")
+            distancia = min((abs((fecha-f).days) for f in fechas if fecha), default=9999)
+            diferencia = abs(numero_seguro(r["gramos"]) - numero_seguro(t.get("weight")))
+            candidatos.append((str(t.get("status"))=="3", distancia, diferencia, clave, int(r["id"])))
+    resultado = dict(vinculos)
+    for _, _, _, clave, registro in sorted(candidatos):
+        if clave not in resultado and registro not in usados:
+            resultado[clave] = registro
+            usados.add(registro)
+    return resultado
+
+
+def pagina_nube(cursor):
+    from urllib.parse import urlencode
+    parametros = {"limit":100}
+    if cursor:
+        parametros["after"] = cursor
+    from urllib import request
+    class SinRedireccion(request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    req = request.Request("https://api.bambulab.com/v1/user-service/my/tasks?"+urlencode(parametros),
+                          headers={"Authorization":"Bearer "+st.secrets["BAMBU_TOKEN"].strip(),
+                                   "Accept":"application/json","User-Agent":"Impresiones3D-Diagnostico/2.0"})
+    with request.build_opener(SinRedireccion()).open(req,timeout=18) as resp:
+        respuesta = json.load(resp)
+        filas = respuesta["hits"]
+    campos = ("id","title","plateIndex","designId","weight","costTime","status","startTime","endTime","amsDetailMapping")
+    trabajos = {}
+    for t in filas:
+        if not t.get("id"):
+            raise ValueError("Falta identificador")
+        datos = {k:t.get(k) for k in campos}
+        datos["amsDetailMapping"] = [
+            {k:m[k] for k in ("filamentType","material","filamentColor","targetColor","weight") if k in m}
+            for m in t.get("amsDetailMapping") or [] if isinstance(m,dict)]
+        trabajos[str(t["id"])] = datos
+    return list(trabajos.values()), respuesta.get("total"), respuesta.get("nextAfter")
+
+
+@st.cache_data(ttl=180,show_spinner=False)
+def sincronizar_bambu():
+    from datetime import datetime, timezone
+    db = db_pedidos()
+    vistos = set()
+    cursor = None
+    total = None
+    while True:
+        instante = datetime.now(timezone.utc).isoformat()
+        filas, cantidad, siguiente = pagina_nube(cursor)
+        if total is None and isinstance(cantidad,int):
+            total = cantidad
+        if not filas:
+            return len(vistos), total is None or len(vistos)>=total
+        ids = {str(t["id"]) for t in filas}
+        if not ids - vistos:
+            return len(vistos), False
+        lote = [dict(tarea=str(t["id"]),datos=t,consultado=instante) for t in filas]
+        db.rpc("archivar_bambu",{"lote":lote}).execute()
+        vistos.update(ids)
+        if total is not None and len(vistos)>=total:
+            return len(vistos), True
+        cursor = str(siguiente or filas[-1]["id"])
+
+
+def leer_archivo_bambu(db):
+    tareas = []
+    ultimo = None
+    while True:
+        consulta = db.table("bambu_historial").select("tarea,datos").order("tarea").limit(500)
+        if ultimo is not None:
+            consulta = consulta.gt("tarea",ultimo)
+        pagina = leer_supabase(consulta).data
+        if not pagina:
+            break
+        tareas.extend(r["datos"] for r in pagina)
+        ultimo = pagina[-1]["tarea"]
+    return sorted(tareas,key=lambda t:str(t.get("startTime") or ""),reverse=True)
+
+
+def estado_bambu(t):
+    return {"2":"Finalizada","3":"Cancelada o fallida","1":"En curso"}.get(str(t.get("status")),"Revisar estado")
+
+
+def filtrar_bambu(tareas,desde,hasta,estado,modelo):
+    resultado = []
+    for t in tareas:
+        fecha = fecha_bambu(t.get("startTime"))
+        if desde and (not fecha or fecha<desde):
+            continue
+        if hasta and (not fecha or fecha>hasta):
+            continue
+        if estado!="Todos" and estado_bambu(t)!=estado:
+            continue
+        if modelo.strip().casefold() in str(t.get("title") or "").casefold():
+            resultado.append(t)
+    return resultado
+
+
+def preparar_bambu(t, opcion):
+    estado = st.session_state
+    estado.pop("producto_activo", None)
+    estado["destino"] = None
+    if opcion:
+        preparar_producto(*opcion)
+    else:
+        estado["pagina_activa"] = "➕ Nueva impresión"
+    diseno = str(t.get("designId"))
+    url = "https://makerworld.com/en/models/"+diseno if diseno.isdigit() and int(diseno)>0 else ""
+    enlace = opcion[1]["link"] if opcion else url
+    estado["bambu_activo"] = t
+    estado["link_calculado"] = enlace
+    estado["resultado"] = dict(modelo=t.get("title") or "Bambu Lab", perfil=f"Bambu Lab · Placa {t.get('plateIndex')}",
+                               horas=numero_seguro(t.get("costTime"))/3600)
+    plan = []
+    for m in t.get("amsDetailMapping") or []:
+        if not isinstance(m,dict):
+            continue
+        material = str(m.get("filamentType") or m.get("material") or "").upper()
+        codigo = str(m.get("targetColor") or m.get("filamentColor") or "").upper()
+        color = {"FFFFFF":"BLANCO","161616":"NEGRO","F95D73":"ROSADO","F330F9":"FUCSIA"}.get(codigo.lstrip("#")[:6],nombre_color(codigo))
+        plan.append({"Material":material,"Color":color,"Material original":material,"Color original":codigo,
+                     "Gramos modelo":max(0.,float(numero_seguro(m.get("weight")))), "Purga extra":0.})
+    if not plan:
+        plan = [{"Material":"","Color":"","Material original":"","Color original":"","Gramos modelo":0.,"Purga extra":0.}]
+    if len(plan)==1 and not plan[0]["Gramos modelo"]:
+        plan[0]["Gramos modelo"] = float(numero_seguro(t.get("weight")))
+    estado["materiales_plan"] = pd.DataFrame(plan)
+    estado["materiales_editor_version"] = estado.get("materiales_editor_version",0)+1
+    estado["purga_manual"] = True
+    estado["purga_pct"] = 0.0
+    estado.pop("precio_venta_inline",None)
+
+
+def salir_bambu():
+    for k in ("bambu_activo","producto_activo","resultado","materiales_plan","link_calculado","destino","purga_manual","purga_pct"):
+        st.session_state.pop(k,None)
+    st.session_state["pagina_activa"] = PAGINA_BAMBU
+
+
+def mostrar_bambu():
+    st.subheader(PAGINA_BAMBU)
+    db = db_pedidos()
+    if st.button("Actualizar historial"):
+        sincronizar_bambu.clear()
+    if st.secrets.get("BAMBU_TOKEN"):
+        try:
+            with st.spinner("Sincronizando trabajos de Bambu…"):
+                cantidad, completo = sincronizar_bambu()
+            if not completo:
+                st.warning(f"Bambu devolvió {cantidad} trabajos distintos y detuvo la paginación. Puede faltar historial anterior.")
+        except Exception as exc:
+            st.warning("Revisa BAMBU_TOKEN. Se muestra el historial guardado." if getattr(exc,"code",0) in (401,403)
+                       else "Sincronización incompleta. Se muestran los trabajos guardados. Puedes reintentar con Actualizar historial.")
+    else:
+        st.info("Configura BAMBU_TOKEN para sincronizar. Se muestra el historial guardado.")
+    try:
+        tareas = leer_archivo_bambu(db)
+        vinculos = {}
+        while True:
+            inicio = len(vinculos)
+            pagina = leer_supabase(db.table("bambu_vinculos").select("tarea,impresion").order("tarea").range(inicio,inicio+499)).data
+            vinculos.update({r["tarea"]:r["impresion"] for r in pagina})
+            if len(pagina)<500 or len(vinculos)==inicio:
+                break
+    except Exception:
+        st.error("Revisa que bambu_historial.sql esté instalado en Supabase.")
+        return
+    registros = []
+    while True:
+        inicio = len(registros)
+        bloque = leer_supabase(db.table("impresiones").select("id,fecha,persona,modelo,link,gramos")
+                               .order("id",desc=True).range(inicio,inicio+499)).data
+        registros.extend(bloque)
+        if len(bloque) < 500:
+            break
+    pedidos = pedidos_guardados(detalle=True)
+    asociados = cruzar_bambu(tareas,registros,vinculos)
+    libres = {int(r["id"]):r for r in registros if r["id"] not in asociados.values()}
+    opciones = {}
+    for ped in pedidos:
+        for p in ped["productos_pedido"]:
+            quedan = p["cantidad"]-sum(i["unidades_pedido"] for i in p["impresiones"])
+            if quedan>0:
+                opciones[p["id"]] = (ped,p,quedan)
+    conocidos = {}
+    disponibles = list(opciones)
+    for t in sorted(tareas, key=lambda item: str(item.get("status"))=="3"):
+        clave = str(t["id"])
+        if clave in asociados:
+            continue
+        for pid in disponibles:
+            if id_diseno(opciones[pid][1]["link"]) == str(t.get("designId")):
+                conocidos[clave] = pid
+                disponibles.remove(pid)
+                break
+    pendientes = [t for t in tareas if str(t["id"]) not in asociados and str(t["id"]) not in conocidos]
+    vista = st.radio("Mostrar",["Pendientes de registrar","Todas"],horizontal=True,key="vista_bambu")
+    st.caption(f"{len(pendientes)} pendientes de {len(tareas)} trabajos guardados · Horario de Chile · Estimación de Bambu")
+    if conocidos:
+        st.info(f"{len(conocidos)} trabajos coinciden con links de pedidos. Revisa el consumo en Todas.")
+    inicio, fin, situacion, buscar = st.columns([1,1,1.3,1.7])
+    desde = inicio.date_input("Desde",value=None,format="DD/MM/YYYY",key="bam_desde")
+    hasta = fin.date_input("Hasta",value=None,format="DD/MM/YYYY",key="bam_hasta")
+    estado_filtro = situacion.selectbox("Estado",["Todos","Finalizada","En curso","Cancelada o fallida","Revisar estado"],key="bam_estado")
+    modelo = buscar.text_input("Modelo",placeholder="Buscar por nombre",key="bam_modelo")
+    if desde and hasta and desde>hasta:
+        st.warning("La fecha inicial debe ser anterior o igual a la final.")
+        return
+    visibles = filtrar_bambu(tareas if vista=="Todas" else pendientes,desde,hasta,estado_filtro,modelo)
+    if not visibles:
+        st.info("Sin trabajos para esta selección.")
+        return
+    paginas = (len(visibles)+24)//25
+    pagina = st.selectbox("Página",range(1,paginas+1),format_func=lambda x:f"{x} de {paginas} · {len(visibles)} trabajos") if paginas>1 else 1
+    for t in visibles[(pagina-1)*25:pagina*25]:
+        k = str(t["id"])
+        d = str(t.get("designId"))
+        fecha = fecha_bambu(t.get("startTime"))
+        estado = estado_bambu(t)
+        with st.container(border=True):
+            info,accion = st.columns([4,1.5],vertical_alignment="center")
+            info.write(f"**{t.get('title') or 'Sin título'}** · Placa {t.get('plateIndex')}")
+            info.caption(f"{fecha or '—'} · {estado} · {t.get('weight')} g · {formatear_duracion(numero_seguro(t.get('costTime'))/3600)}")
+            if k in asociados:
+                accion.write(("✅ Vinculada" if k in vinculos else "🔗 Coincidencia manual")+f" · #{asociados[k]}")
+            elif k in conocidos:
+                op = opciones[conocidos[k]]
+                accion.button(f"Pedido #{op[0]['id']} · Revisar", key="conocido_"+k,on_click=preparar_bambu,args=(t,op))
+                info.caption("Link conocido · Consumo por registrar")
+            else:
+                accion.button("Asignar",key="asignar_"+k,on_click=preparar_bambu,args=(t,None))
+            with st.expander("Revisar registro o pedido"):
+                if d.isdigit() and int(d)>0:
+                    st.link_button("Abrir en MakerWorld","https://makerworld.com/en/models/"+d)
+                if k in vinculos:
+                    st.caption("Trabajo vinculado a una impresión guardada.")
+                    continue
+                if k in conocidos:
+                    st.button("Asignar por separado",key="separar_"+k,on_click=preparar_bambu,args=(t,None))
+                if k in asociados:
+                    st.caption("Coincidencia por enlace. Confírmala para fijar la asociación o registra otra impresión si es una repetición.")
+                    st.button("Registrar como repetición",key="repetir_"+k,on_click=preparar_bambu,args=(t,None))
+                ids = ([asociados[k]] if k in asociados else [])+list(libres)
+                if ids:
+                    por_id = {int(r["id"]):r for r in registros}
+                    elegido = st.selectbox("Vincular con el historial sin descontar material",ids,
+                        index=0 if k in asociados else None,key="hist_"+k,
+                        format_func=lambda i:f"#{i} · {por_id[i]['fecha']} · {por_id[i]['modelo']} · {por_id[i]['persona']}")
+                    if st.button("Confirmar vínculo",key="fijar_"+k,disabled=elegido is None):
+                        try:
+                            db.table("bambu_vinculos").insert(dict(tarea=k,impresion=elegido)).execute()
+                        except Exception:
+                            st.error("Revisa si el trabajo o la impresión ya tienen un vínculo.")
+                        else:
+                            st.rerun()
+                if opciones:
+                    orden = sorted(opciones,key=lambda i:id_diseno(opciones[i][1]["link"])!=d)
+                    pid = st.selectbox("Pedido pendiente",orden,index=None,key="ped_"+k,
+                        format_func=lambda i:f"#{opciones[i][0]['id']} · {opciones[i][0]['cliente']} · {opciones[i][1]['nombre']} · fila {i}")
+                    if pid is not None:
+                        st.button("Preparar para este pedido",key="usar_"+k,on_click=preparar_bambu,args=(t,opciones[pid]))
+
+
 PAGINAS = [
     "➕ Nueva impresión",
     PAGINA_PEDIDOS,
+    PAGINA_BAMBU,
     "🧵 Inventario",
     "📋 Historial",
     "💳 Registrar pago",
@@ -2589,6 +2889,8 @@ PAGINAS = [
     "📊 Resumen"
 ]
 
+if st.session_state.pop("volver_bambu",False):
+    salir_bambu()
 if st.session_state.pop("volver_a_pedidos", False):
     st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
@@ -2608,6 +2910,13 @@ if pagina_activa is None:
 # NUEVA IMPRESIÓN
 # =========================================================
 
+if pagina_activa != "➕ Nueva impresión" and st.session_state.get("bambu_activo"):
+    for campo in ("bambu_activo","resultado","producto_activo","materiales_plan","link_calculado","purga_manual","purga_pct","destino"):
+        st.session_state.pop(campo,None)
+
+if pagina_activa == PAGINA_BAMBU:
+    mostrar_bambu()
+
 if pagina_activa == PAGINA_PEDIDOS:
     mostrar_pedidos()
 
@@ -2615,18 +2924,25 @@ if pagina_activa == PAGINA_PEDIDOS:
 if pagina_activa == "➕ Nueva impresión":
     st.subheader("Nueva impresión")
 
+    trabajo = st.session_state.get("bambu_activo")
+    if trabajo:
+        st.info(f"Bambu Lab · {trabajo.get('weight')} g informados. Revisa colores, gramos y tiempo estimado. Purga adicional inicial 0 %.")
+        if str(trabajo.get("status")) != "2":
+            st.warning("Trabajo sin éxito confirmado. Corrige el consumo y la duración antes de guardar.")
+        st.button("Volver a Bambu Lab",on_click=salir_bambu)
     activo = st.session_state.get("producto_activo")
     unidades = 1
     if activo:
         st.info(f"Pedido #{activo['pedido']} · {activo['cliente']} · {activo['nombre']}")
         if activo.get("indicaciones"):
             st.text(f"Indicaciones del pedido: {activo['indicaciones']}")
-        st.button("Volver al pedido", on_click=salir_del_producto)
+        if not trabajo:
+            st.button("Volver al pedido", on_click=salir_del_producto)
         unidades = st.number_input("Unidades de este producto que salen de esta impresión",
                                    min_value=1, max_value=activo.get("anticipadas") or activo["pendientes"], key=f"unidades_{activo['solicitud']}")
         st.caption("Ingresa el tiempo y los gramos totales de esta tanda.")
     link = st.text_input(
-        value=activo["link"] if activo else "", disabled=bool(activo),
+        value=activo["link"] if activo else (st.session_state.get("link_calculado","") if trabajo else ""), disabled=bool(activo),
         key=f"link_{activo['solicitud']}" if activo else "link_modelo",
         label="Link del modelo",
         placeholder="Pega aquí el link de MakerWorld..."
@@ -2678,7 +2994,9 @@ if pagina_activa == "➕ Nueva impresión":
 
     destino = st.session_state["destino"]
 
-    if st.button("Calcular", type="primary"):
+    if trabajo:
+        st.session_state["link_calculado"] = link.strip()
+    elif st.button("Calcular", type="primary"):
         if not link:
             st.error("Primero pega un link de MakerWorld.")
 
@@ -2815,7 +3133,7 @@ if pagina_activa == "➕ Nueva impresión":
                 for i, fila in enumerate(plan_df.to_dict("records")):
                     clave = f"filamento_{version}_{i}"
                     original = fila.get("Color original") or "Sin especificar"
-                    st.caption(f"Filamento {i + 1} · MakerWorld: {original} ({fila.get('Material original', '')})")
+                    st.caption(f"Filamento {i + 1} · Origen: {original} ({fila.get('Material original', '')})")
                     material, color = elegir_filamento(stock, clave, fila["Material"], fila["Color"])
                     gramos = st.number_input("Gramos del modelo", min_value=0.0,
                                              value=numero_seguro(fila["Gramos modelo"]), key=clave + "_g")
@@ -3021,14 +3339,14 @@ if pagina_activa == "➕ Nueva impresión":
 
             st.divider()
             fecha_impresion = st.date_input(
-                "Fecha", value=date.today(), format="DD/MM/YYYY"
+                "Fecha", value=(fecha_bambu(trabajo.get("startTime")) or hoy_chile()) if trabajo else date.today(), format="DD/MM/YYYY"
             )
 
             if st.button(
                 "💾 Guardar impresión",
                 type="primary",
                 disabled=(
-                    bool(faltantes)
+                    bool(faltantes) or not destino_actual or (bool(trabajo) and tiempo_editado<=0)
                     or peso_modelo <= 0
                     or filas_sin_color > 0
                 )
@@ -3063,14 +3381,15 @@ if pagina_activa == "➕ Nueva impresión":
                             costo_total,
                             precio_venta_actual,
                             ganancia,
-                            **(dict(producto_activo=activo, unidades=unidades, necesidades=necesidades) if activo else {})
+                            producto_activo=activo, unidades=unidades, necesidades=necesidades,
+                            tarea_bambu=str(trabajo["id"]) if trabajo else None
                         )
 
                     except Exception as exc:
                         st.error(f"No se pudo confirmar la impresión. Revisa el pedido antes de reintentar. {exc}")
                         st.stop()
                     try:
-                        if necesidades and not activo:
+                        if necesidades and not activo and not trabajo:
                             descontar_inventario(necesidades, impresion_id)
                     except Exception:
                         # Si falla el descuento, quitamos la impresión recién creada
@@ -3083,7 +3402,9 @@ if pagina_activa == "➕ Nueva impresión":
                         + ("· stock actualizado ✅" if necesidades else "· sin descuento de stock ✅")
                     )
 
-                    if activo:
+                    if trabajo:
+                        st.session_state["volver_bambu"] = True
+                    elif activo:
                         st.session_state.pop("producto_activo", None)
                         st.session_state["volver_a_pedidos"] = True
                     for clave in ["resultado", "materiales_plan"]:
