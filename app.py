@@ -1359,6 +1359,12 @@ def orden_pedido(p):
     return (pedido_completo(p), clave_cliente(p.get("cliente") or p["destino"]), -p["id"])
 
 
+def enviar_cambio_producto(datos, precio=None):
+    if precio is not None and datos["p_accion"] == "agregar":
+        return db_pedidos().rpc("agregar_producto_con_precio", dict(datos, p_precio=int(precio))).execute()
+    return db_pedidos().rpc("editar_link_pedido", datos).execute()
+
+
 def completar_ampliacion():
     estado = st.session_state
     lote = estado["ampliacion_pedido"]
@@ -1366,9 +1372,9 @@ def completar_ampliacion():
     while lote["filas"]:
         fila, solicitud = lote["filas"][0]
         try:
-            db_pedidos().rpc("editar_link_pedido", dict(p_pedido=n, p_accion="agregar",
+            enviar_cambio_producto(dict(p_pedido=n, p_accion="agregar",
                 p_producto=None, p_anterior=None, p_link=fila["link"], p_nombre=fila["nombre"],
-                p_cantidad=fila["cantidad"], p_nota=fila["indicaciones"], p_solicitud=solicitud)).execute()
+                p_cantidad=fila["cantidad"], p_nota=fila["indicaciones"], p_solicitud=solicitud), fila.get("precio_unitario"))
         except Exception:
             st.warning(f"Pedido #{n} · {lote['hechas']} filas confirmadas. No se pudo confirmar la siguiente. Revisa el pedido antes de reintentar.")
             return
@@ -1418,18 +1424,30 @@ def nuevo_pedido(lista_pedidos):
         st.caption("Se conservan las fechas y los pagos del pedido anterior. Agrega solo los productos nuevos.")
     fecha = None if personal or elegido else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
     st.caption("Pega un link o escribe el ID numérico del modelo de MakerWorld por fila. Puedes dejar la cantidad vacía si es una unidad.")
-    productos = st.data_editor(pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")]),
-        num_rows="dynamic", hide_index=True, use_container_width=True, key=f"productos_{solicitud}",
-        column_config={"Cantidad": st.column_config.NumberColumn(min_value=1, step=1)})
+    tabla = pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")])
+    columnas = {"Cantidad": st.column_config.NumberColumn(min_value=1, step=1)}
+    if not personal:
+        tabla.insert(3, "Precio", pd.Series([pd.NA], dtype="Int64"))
+        columnas["Precio"] = st.column_config.NumberColumn("Precio unitario ($)", min_value=0, step=1, format="$%d")
+        st.caption("Precio en pesos por unidad. Déjalo vacío si aún no lo defines.")
+    productos = st.data_editor(tabla, num_rows="dynamic", hide_index=True, use_container_width=True,
+                               key=f"productos_{solicitud}_{personal}", column_config=columnas)
+    if not personal and "Precio" in productos:
+        subtotal = sum(int(v) * (1 if pd.isna(c) else int(c)) for v, c in zip(productos["Precio"], productos["Cantidad"]) if pd.notna(v))
+        st.caption("Subtotal de las filas con precio · " + formatear_clp(subtotal))
     guardar, cancelar = st.columns([1, 3])
     if cancelar.button("Cancelar", key=f"cancelar_pedido_{solicitud}"):
         st.session_state.pop("borrador_pedido", None)
         st.rerun()
     if guardar.button(f"Agregar al #{elegido}" if elegido else "Guardar pedido", type="primary", key=f"guardar_pedido_{solicitud}"):
         filas = []
-        for _, fila in productos.astype(object).fillna("").iterrows():
+        for _, fila in productos.astype(object).where(productos.notna(), "").iterrows():
             link, nombre, nota = (str(fila[c]).strip() for c in ("Link", "Producto", "Indicaciones"))
-            if not (link or nombre or nota):
+            precio = None if personal or fila.get("Precio", "") == "" else fila["Precio"]
+            if precio is not None and (precio < 0 or int(precio) != precio):
+                st.error("Ingresa el precio en pesos enteros, desde $0.")
+                return
+            if not (link or nombre or nota or precio is not None):
                 continue
             link = normalizar_link_modelo(link)
             if not link:
@@ -1439,7 +1457,7 @@ def nuevo_pedido(lista_pedidos):
             if float(cantidad) != int(cantidad) or cantidad < 1:
                 st.error("La cantidad debe ser un número entero mayor que cero.")
                 return
-            filas.append(dict(link=link, nombre=nombre or f"Producto {len(filas)+1}", indicaciones=nota, cantidad=int(cantidad)))
+            filas.append(dict(link=link, nombre=nombre or f"Producto {len(filas)+1}", indicaciones=nota, cantidad=int(cantidad), precio_unitario=None if precio is None else int(precio)))
         if not cliente.strip() or not filas:
             st.error("Escribe el nombre del cliente y agrega al menos un link.")
             return
@@ -1450,7 +1468,7 @@ def nuevo_pedido(lista_pedidos):
             st.rerun()
             return
         try:
-            resultado = db_pedidos().rpc("crear_pedido_venta", dict(p_solicitud=solicitud, p_cliente=cliente.strip(), p_destino=destino,
+            resultado = db_pedidos().rpc("crear_pedido_con_precios" if any(f["precio_unitario"] is not None for f in filas) else "crear_pedido_venta", dict(p_solicitud=solicitud, p_cliente=cliente.strip(), p_destino=destino,
                 p_fecha=fecha.isoformat() if fecha else None, p_total=None, p_productos=filas)).execute()
         except Exception as exc:
             st.error(f"No se pudo confirmar el pedido. Puedes reintentar. {exc}")
@@ -1475,7 +1493,7 @@ def alternar_edicion_pedido(cliente):
     estado.pop("pedido_nuevo_producto", None)
 
 
-def aplicar_fila_pedido(pedido, accion, producto=None, link=None, nombre="", cantidad=1, nota=""):
+def aplicar_fila_pedido(pedido, accion, producto=None, link=None, nombre="", cantidad=1, nota="", precio=None):
     if accion != "quitar":
         link = normalizar_link_modelo(link or "")
         if not link or (accion == "agregar" and not nombre.strip()):
@@ -1493,7 +1511,7 @@ def aplicar_fila_pedido(pedido, accion, producto=None, link=None, nombre="", can
     solicitudes = st.session_state.setdefault("solicitudes_edicion", {})
     solicitud = solicitudes.setdefault(clave, str(uuid4()))
     try:
-        db_pedidos().rpc("editar_link_pedido", dict(datos, p_solicitud=solicitud)).execute()
+        enviar_cambio_producto(dict(datos, p_solicitud=solicitud), precio)
     except Exception:
         st.error("No se pudo confirmar el cambio. Revisa el pedido antes de volver a intentarlo.")
         return
@@ -1548,14 +1566,19 @@ def editar_filas_pedido(pedido, productos):
             st.rerun()
         return
     nueva = base + estado["id_fila_nueva"]
-    producto, url, unidades, indicaciones = st.columns([2.4, 3.5, 1.3, 2])
+    precio = None
+    if pedido["destino"] == "Venta":
+        producto, url, unidades, importe, indicaciones = st.columns([2.4, 3.5, 1.3, 2, 2])
+        precio = importe.number_input("Precio unitario ($)", min_value=0, step=1, value=None, placeholder="Por definir", key=nueva+"_precio")
+    else:
+        producto, url, unidades, indicaciones = st.columns([2.4, 3.5, 1.3, 2])
     nombre = producto.text_input("Producto", key=nueva+"_nombre")
     link = url.text_input("Link o ID de MakerWorld", key=nueva+"_link")
     cantidad = unidades.number_input("Cantidad", min_value=1, value=1, step=1, key=nueva+"_cantidad")
     nota = indicaciones.text_input("Indicaciones", key=nueva+"_nota")
     guardar, cancelar = st.columns([1, 4])
     if guardar.button("Guardar fila", key=nueva+"_guardar", type="primary"):
-        aplicar_fila_pedido(pedido, "agregar", link=link, nombre=nombre, cantidad=cantidad, nota=nota)
+        aplicar_fila_pedido(pedido, "agregar", link=link, nombre=nombre, cantidad=cantidad, nota=nota, precio=precio)
     if cancelar.button("Cancelar", key=nueva+"_cancelar"):
         estado.pop("pedido_nuevo_producto", None)
         st.rerun()
