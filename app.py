@@ -3891,7 +3891,7 @@ if pagina_activa == "📊 Resumen":
 
     with caja2:
         st.metric(
-            "💳 Por cobrar",
+            "💳 Por cobrar a socios",
             formatear_clp(por_cobrar_total)
         )
 
@@ -4031,6 +4031,52 @@ if pagina_activa == "📊 Resumen":
                     <= fecha_fin
                 )
             ]
+
+    ventas_periodo = ventas_por_pedido(impresiones, pedidos)
+    if fecha_inicio and fecha_fin and not ventas_periodo.empty:
+        ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
+
+    st.write("### Desglose del período")
+    st.caption("Las ventas se agrupan por fecha de impresión o pedido y estado de pago actual. "
+               "Los anticipos abiertos se incluyen en la caja acumulada.")
+    pagadas = ventas_periodo["pago_validado"].fillna(False).eq(True)
+    cobradas = ventas_periodo.loc[pagadas]
+    pendientes = ventas_periodo.loc[~pagadas]
+    col_pagadas, col_pendientes, col_gastos = st.columns(3)
+    for columna, titulo, grupo in [
+        (col_pagadas, "Ventas pagadas", cobradas),
+        (col_pendientes, "Ventas pendientes de pago", pendientes),
+    ]:
+        with columna.container(border=True):
+            precios = pd.to_numeric(grupo["precio_venta"], errors="coerce")
+            costos = pd.to_numeric(grupo["costo_total"], errors="coerce")
+            st.metric(titulo, formatear_clp(precios.sum()))
+            st.caption(f"{len(grupo)} registros · Costo de venta {formatear_clp(costos.sum())}")
+            if precios.isna().any() or costos.isna().any():
+                st.caption("Totales parciales por datos faltantes de precio o costo.")
+            else:
+                st.write(f"**Margen bruto** · {formatear_clp(precios.sum() - costos.sum())}")
+
+    categorias = gastos_periodo["categoria"].fillna("Sin categoría").replace("", "Sin categoría")
+    por_categoria = gastos_periodo.groupby(categorias)["monto"].sum().sort_values(ascending=False)
+    with col_gastos.container(border=True):
+        st.metric("Gastos e insumos", formatear_clp(gastos_periodo["monto"].sum()))
+        st.write(f"**Filamento / insumos** · {formatear_clp(por_categoria.get('Filamento / insumos', 0))}")
+        for categoria, monto in por_categoria.items():
+            if categoria != "Filamento / insumos":
+                st.write(f"{categoria} · {formatear_clp(monto)}")
+
+    st.write("#### Costos de producción de las ventas")
+    st.caption("El margen bruto descuenta el costo registrado de impresión. Las compras de insumos "
+               "se muestran aparte para evitar descontar dos veces el material.")
+    costos_venta = impresiones_periodo.loc[impresiones_periodo["persona"].eq("Venta")]
+    componentes = {"Material consumido": "costo_material", "Electricidad": "costo_electricidad",
+                   "Depreciación": "costo_depreciacion", "Costo registrado": "costo_total"}
+    for columna, (nombre, campo) in zip(st.columns(4), componentes.items()):
+        columna.metric(nombre, formatear_clp(pd.to_numeric(costos_venta[campo], errors="coerce").sum()))
+    st.caption("Costos según fecha de impresión. Los pedidos pagados en conjunto figuran en ventas "
+               "según fecha de pedido. El costo registrado incluye los ajustes manuales.")
+    st.divider()
 
     efectos_periodo = efectos_gastos_por_persona(
         gastos_periodo
@@ -4336,9 +4382,6 @@ if pagina_activa == "📊 Resumen":
         st.write("**Anticipos por imprimir · " + formatear_clp(sum(x["Monto"] for x in anticipos)) + "**")
         st.caption("Ya incluidos en caja. Se incorporan a las ventas al imprimir.")
         st.dataframe(pd.DataFrame(anticipos), hide_index=True)
-    ventas_periodo = ventas_por_pedido(impresiones, pedidos)
-    if fecha_inicio and fecha_fin and not ventas_periodo.empty:
-        ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
     st.caption("Cada impresión aparece con su precio y estado de cobro. Los pedidos cobrados completos antes de este cambio conservan su registro original.")
 
     total_ventas = (
@@ -4392,10 +4435,14 @@ if pagina_activa == "📊 Resumen":
         st.info("No hay ventas en el período seleccionado.")
     else:
         cobrado = total_ventas_cobradas(ventas_periodo)
-        st.caption(
-            f"Cobrado: {formatear_clp(cobrado)} · "
-            f"Pendiente de cobro: {formatear_clp(total_ventas - cobrado)}"
-        )
+        cobros, por_cobrar = st.columns(2)
+        with cobros.container(border=True):
+            st.metric("🟢 Cobrado de las ventas", formatear_clp(cobrado))
+        with por_cobrar.container(border=True):
+            st.metric("🟠 Pendiente de cobro", formatear_clp(total_ventas - cobrado))
+        if total_ventas > 0 and 0 <= cobrado <= total_ventas:
+            avance = float(cobrado / total_ventas)
+            st.progress(avance, text=f"{avance:.1%} cobrado de {formatear_clp(total_ventas)} vendidos")
         detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
         detalle["Pago"] = detalle["pago_validado"].eq(True).map(
             {True: "Cobrado", False: "Pendiente"}
