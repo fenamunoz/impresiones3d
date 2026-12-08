@@ -27,7 +27,9 @@ from utilidades import formatear_clp
 
 
 def mostrar_resumen():
-    st.subheader("📊 Resumen")
+    st.subheader("📊 Resumen general")
+    st.caption("Caja, ventas, producción y cuentas de socios en un solo lugar.")
+    _estilos_dashboard()
 
     impresiones = cargar_impresiones()
     pagos = cargar_pagos()
@@ -80,6 +82,7 @@ def mostrar_resumen():
     gastos_totales = gastos["monto"].sum() if not gastos.empty else 0
 
     st.write("### 💼 Caja común")
+    st.caption("Saldos acumulados · no afectados por el filtro de período")
 
     columnas = st.columns(5)
     for col, (titulo, valor, clave) in zip(
@@ -127,7 +130,7 @@ def mostrar_resumen():
     # FILTRO DE PERÍODO
     # -----------------------------------------------------
 
-    with st.expander("Período", icon=":material/filter_alt:"):
+    with st.expander("Filtrar actividad por período", icon=":material/filter_alt:"):
         periodo = st.selectbox(
             "Periodo",
             ["Todo", "Este mes", "Mes pasado", "Últimos 30 días", "Personalizado"],
@@ -195,7 +198,7 @@ def mostrar_resumen():
     if fecha_inicio and fecha_fin and not ventas_periodo.empty:
         ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
 
-    st.write("### Actividad del período")
+    st.write("### 📈 Actividad del período")
     ayuda_ui(
         "Las ventas se agrupan por fecha de impresión o pedido y estado de pago actual. Los anticipos abiertos se incluyen en caja."
     )
@@ -262,6 +265,7 @@ def mostrar_resumen():
 
     cantidad_ventas = len(ventas_periodo)
 
+    st.write("#### Resultado de ventas")
     for col, (titulo, valor) in zip(
         st.columns(4),
         [
@@ -336,6 +340,7 @@ def mostrar_resumen():
             "prod_" + campo,
         ):
             detalle_ui(nombre, impresiones_periodo[["id", "fecha", "persona", "modelo", campo]])
+    _graficos_actividad(cobradas, pendientes, impresiones_periodo, componentes)
     st.divider()
 
     efectos_periodo = efectos_gastos_por_persona(gastos_periodo)
@@ -394,7 +399,7 @@ def mostrar_resumen():
 
         saldo_acumulado = fila["Saldo acumulado"]
 
-        with columnas[i]:
+        with columnas[i], st.container(border=True):
             st.button(
                 f"**{persona}**",
                 type="tertiary",
@@ -450,18 +455,18 @@ def mostrar_resumen():
 
     barras_costo = (
         alt.Chart(base)
-        .mark_bar(color=AZUL, size=68, opacity=0.80, cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
+        .mark_bar(color=AZUL, size=48, opacity=0.80, cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
         .encode(
             x=alt.X(
                 "Persona:N",
                 sort=PERSONAS,
                 title=None,
-                axis=alt.Axis(labelColor="white", titleColor="white", labelAngle=0),
+                axis=alt.Axis(labelAngle=0),
             ),
             y=alt.Y(
                 "Cargo periodo:Q",
                 title="Monto ($)",
-                axis=alt.Axis(labelColor="white", titleColor="white", gridColor="#374151"),
+                axis=alt.Axis(format="~s", gridOpacity=0.22),
             ),
             tooltip=["Persona:N", alt.Tooltip("Cargo periodo:Q", title="Cargos", format=",.0f")],
         )
@@ -469,7 +474,7 @@ def mostrar_resumen():
 
     barras_pago = (
         alt.Chart(base)
-        .mark_bar(color=VERDE, size=42, opacity=0.95, cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
+        .mark_bar(color=VERDE, size=30, opacity=0.95, cornerRadiusTopLeft=5, cornerRadiusTopRight=5)
         .encode(
             x=alt.X("Persona:N", sort=PERSONAS),
             y=alt.Y("Pago efectivo periodo:Q"),
@@ -482,14 +487,104 @@ def mostrar_resumen():
 
     etiquetas = (
         alt.Chart(base)
-        .mark_text(dy=-10, color="white", fontSize=13, fontWeight="bold")
+        .mark_text(dy=-10, fontSize=12, fontWeight="bold")
         .encode(x=alt.X("Persona:N", sort=PERSONAS), y=alt.Y("AlturaTexto:Q"), text="Texto:N")
     )
 
-    grafico = (barras_costo + barras_pago + etiquetas).properties(height=360)
+    grafico = (barras_costo + barras_pago + etiquetas).properties(height=320).configure_view(stroke=None)
 
-    with st.expander("Comparar cargos y pagos del período"):
+    with st.container(border=True):
+        st.markdown("**Cargos y pagos por socio**")
+        st.caption(":blue[●] Cargos del período  ·  :green[●] Pagos y adelantos  ·  Etiquetas: diferencia del período")
         st.altair_chart(grafico, use_container_width=True)
+
+
+
+def _estilos_dashboard():
+    # Solo afecta a los indicadores del Resumen. Conserva sus callbacks.
+    st.html("""<style>
+    [class*="st-key-indicador_caja_"] button,
+    [class*="st-key-indicador_periodo_"] button,
+    [class*="st-key-indicador_ventas_"] button,
+    [class*="st-key-indicador_prod_"] button {
+        min-height: 90px; width: 100%; padding: .65rem .45rem;
+        border: 1px solid rgba(148,163,184,.28); border-radius: 12px;
+        background: rgba(148,163,184,.045); white-space: normal;
+    }
+    [class*="st-key-indicador_caja_"] button strong,
+    [class*="st-key-indicador_periodo_"] button strong,
+    [class*="st-key-indicador_ventas_"] button strong,
+    [class*="st-key-indicador_prod_"] button strong {
+        font-size: clamp(1rem,1.6vw,1.55rem); line-height: 1.35;
+        font-variant-numeric: tabular-nums;
+    }
+    [class*="st-key-indicador_caja_caja"] button {border-top: 3px solid #60a5fa;}
+    [class*="st-key-indicador_caja_debe"] button,
+    [class*="st-key-indicador_periodo_Pendiente"] button {border-top: 3px solid #fb923c;}
+    [class*="st-key-indicador_caja_favor"] button,
+    [class*="st-key-indicador_caja_ventas"] button,
+    [class*="st-key-indicador_periodo_Pagado"] button {border-top: 3px solid #22c55e;}
+    [class*="st-key-indicador_caja_gastos"] button {border-top: 3px solid #a78bfa;}
+    </style>""")
+
+
+def _datos_graficos(cobradas, pendientes, impresiones, componentes):
+    """Usa los mismos datos filtrados que las tarjetas; no consulta la BD."""
+    cobros = pd.DataFrame([
+        {"Estado": "Pagado", "Monto": float(cobradas["precio_venta"].sum())},
+        {"Estado": "Pendiente", "Monto": float(pendientes["precio_venta"].sum())},
+    ])
+    costos = pd.DataFrame([
+        {"Concepto": nombre, "Monto": float(pd.to_numeric(impresiones[campo], errors="coerce").sum())}
+        for nombre, campo in componentes.items() if campo != "costo_total"
+    ])
+    for df in (cobros, costos):
+        df["Monto CLP"] = df["Monto"].map(formatear_clp)
+    return cobros, costos
+
+
+def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
+    cobros, costos = _datos_graficos(cobradas, pendientes, impresiones, componentes)
+    col_cobros, col_costos = st.columns(2)
+    with col_cobros, st.container(border=True):
+        st.markdown("**Estado de cobro de ventas**")
+        st.caption("Según el estado de pago actual de las ventas del período.")
+        total = float(cobros["Monto"].sum())
+        pagado = float(cobros.loc[cobros["Estado"] == "Pagado", "Monto"].iloc[0])
+        colores = alt.Color("Estado:N", scale=alt.Scale(
+            domain=["Pagado", "Pendiente"], range=["#22c55e", "#fb923c"]),
+            legend=alt.Legend(title=None, orient="bottom"))
+        tooltip = ["Estado:N", alt.Tooltip("Monto CLP:N", title="Monto")]
+        if total > 0 and cobros["Monto"].ge(0).all():
+            anillo = alt.Chart(cobros).mark_arc(innerRadius=66, outerRadius=100).encode(
+                theta=alt.Theta("Monto:Q", stack=True), color=colores, tooltip=tooltip)
+            centro = pd.DataFrame({"Porcentaje": [f"{pagado / total:.0%}"], "Etiqueta": ["cobrado"]})
+            cifra = alt.Chart(centro).mark_text(fontSize=30, fontWeight="bold", dy=-9).encode(text="Porcentaje:N")
+            texto = alt.Chart(centro).mark_text(fontSize=12, dy=17).encode(text="Etiqueta:N")
+            st.altair_chart((anillo + cifra + texto).properties(height=260).configure_view(stroke=None), use_container_width=True)
+        elif cobros["Monto"].ne(0).any():
+            barras = alt.Chart(cobros).mark_bar(cornerRadiusEnd=4).encode(
+                y=alt.Y("Estado:N", title=None, sort=["Pagado", "Pendiente"]),
+                x=alt.X("Monto:Q", title="Monto ($)"), color=colores, tooltip=tooltip)
+            st.altair_chart(barras.properties(height=260).configure_view(stroke=None), use_container_width=True)
+        else:
+            st.info("Sin montos de ventas para el período.")
+        st.caption(f"Pagado: {formatear_clp(pagado)}  ·  Pendiente: {formatear_clp(cobros.loc[cobros['Estado'] == 'Pendiente', 'Monto'].iloc[0])}")
+
+    with col_costos, st.container(border=True):
+        st.markdown("**Composición del costo de producción**")
+        st.caption("Todas las impresiones: ventas, personales y para Todos.")
+        orden = list(costos["Concepto"])
+        if costos["Monto"].ne(0).any():
+            barras = alt.Chart(costos).mark_bar(size=34, cornerRadiusEnd=5).encode(
+                y=alt.Y("Concepto:N", title=None, sort=orden, axis=alt.Axis(labelLimit=160)),
+                x=alt.X("Monto:Q", title="Monto ($)", axis=alt.Axis(format="~s", gridOpacity=.22)),
+                color=alt.Color("Concepto:N", scale=alt.Scale(domain=orden, range=["#60a5fa", "#fbbf24", "#a78bfa"]), legend=None),
+                tooltip=["Concepto:N", alt.Tooltip("Monto CLP:N", title="Monto")])
+            st.altair_chart(barras.properties(height=260).configure_view(stroke=None), use_container_width=True)
+        else:
+            st.info("Sin costos de producción para el período.")
+        st.caption("Suma de componentes: " + formatear_clp(costos["Monto"].sum()))
 
 
 def _abrir_venta_historial(identificador):
