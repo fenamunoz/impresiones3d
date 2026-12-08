@@ -525,46 +525,53 @@ def _calendario_cuotas(hoy):
 
 
 def _cuotas_impresora_ui():
-    """Indicador informativo: no crea cargos ni registra pagos."""
+    """Calendario compacto e informativo; no crea cargos ni registra pagos."""
     hoy = datetime.now(ZoneInfo("America/Santiago")).date()
     fechas, futuras = _calendario_cuotas(hoy)
     cuota_socio = 51666
     transcurridas = len(fechas) - len(futuras)
     meses = ("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
     segmentos = "".join(
-        '<div style="flex:1;min-width:0;text-align:center">'
-        f'<div style="height:8px;border-radius:4px;background:{"#60a5fa" if fecha < hoy else "#414141"}"></div>'
-        f'<div style="font-size:10px;margin-top:4px;">{meses[fecha.month - 1]}</div></div>'
-        for fecha in fechas
+        f'<div style="flex:1;min-width:0;text-align:center" title="Cuota {i} · {fecha:%d/%m/%Y}">'
+        f'<div style="height:6px;border-radius:3px;background:{"#60a5fa" if fecha < hoy else "#fb923c" if fecha == hoy else "#525252"}"></div>'
+        f'<div style="font-size:.72rem;margin-top:3px;white-space:nowrap">{meses[fecha.month - 1]}</div>'
+        f'<div style="font-size:.67rem;opacity:.75;white-space:nowrap">{fecha:%d/%m}</div></div>'
+        for i, fecha in enumerate(fechas, 1)
     )
+    if futuras:
+        proxima = futuras[0]
+        dias = (proxima - hoy).days
+        aviso = "Vence hoy" if dias == 0 else "Falta 1 día" if dias == 1 else f"Faltan {dias} días"
+        siguiente = (
+            f'<div style="font-size:.78rem;opacity:.8">Próxima cuota · N° {transcurridas + 1}</div>'
+            f'<div style="font-size:1.3rem;font-weight:700;line-height:1.15">{proxima:%d/%m/%Y}</div>'
+            f'<div style="color:#fb923c;font-size:.8rem">{aviso}</div>'
+        )
+    else:
+        siguiente = '<div style="font-size:.9rem;font-weight:700">Calendario finalizado</div>'
     with st.popover("Ver detalle cuotas de la impresora"):
-        st.markdown("**🖨️ Cuotas de la impresora**")
-        st.subheader(f"{transcurridas} de {len(fechas)} cuotas", anchor=False)
-        st.html(f'<div style="display:flex;gap:4px">{segmentos}</div>')
-        st.caption("Vencimientos transcurridos según calendario")
-        st.divider()
-        st.caption("Cuota mensual por socio")
-        st.markdown(f"**{formatear_clp(cuota_socio)}**")
-        st.caption(f"Cuotas por vencer: **{len(futuras)}**")
-        st.caption(f"Monto futuro por socio: **{formatear_clp(cuota_socio * len(futuras))}**")
-        st.divider()
-        if futuras:
-            proxima = futuras[0]
-            dias = (proxima - hoy).days
-            st.caption(f"Próxima cuota · N° {transcurridas + 1}")
-            st.subheader(f"{proxima:%d/%m/%Y}", anchor=False)
-            aviso = "Vence hoy" if dias == 0 else "Falta 1 día" if dias == 1 else f"Faltan {dias} días"
-            st.markdown(f":orange[{aviso}]")
-        else:
-            st.markdown("**Calendario finalizado**")
-        st.caption(f"Última cuota: {fechas[-1]:%d/%m/%Y}")
-        st.caption("Solo calendario. Registra tus pagos manualmente en Registrar pago.")
-        st.divider()
-        st.markdown("**Calendario de vencimientos**")
-        for i, fecha in enumerate(fechas, 1):
-            estado = "Fecha transcurrida" if fecha < hoy else "Vence hoy" if fecha == hoy else "Por vencer"
-            st.write(f"Cuota {i} · {fecha:%d/%m/%Y} · {estado}")
-        st.caption("El calendario no acredita pagos ni modifica los saldos.")
+        st.html(f"""
+        <div style="font-family:inherit;line-height:1.3;display:flex;flex-direction:column;gap:10px;min-width:0">
+          <div>
+            <div style="font-size:.95rem;font-weight:600">🖨️ Cuotas de la impresora</div>
+            <div style="font-size:1.4rem;font-weight:700;margin-top:3px">{transcurridas} de {len(fechas)} cuotas</div>
+            <div style="font-size:.75rem;opacity:.75">Vencimientos transcurridos según calendario</div>
+          </div>
+          <div style="display:flex;gap:4px">{segmentos}</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;border-top:1px solid rgba(148,163,184,.25);padding-top:8px">
+            <div><div style="font-size:.75rem;opacity:.8">Cuota mensual por socio</div>
+              <div style="font-size:1.05rem;font-weight:700">{formatear_clp(cuota_socio)}</div></div>
+            <div><div style="font-size:.75rem;opacity:.8">Monto futuro por socio</div>
+              <div style="font-size:1.05rem;font-weight:700">{formatear_clp(cuota_socio * len(futuras))}</div></div>
+          </div>
+          <div style="font-size:.78rem">Cuotas por vencer: <strong>{len(futuras)}</strong></div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;border-top:1px solid rgba(148,163,184,.25);padding-top:8px">
+            <div>{siguiente}</div>
+            <div style="font-size:.75rem;opacity:.8">Última cuota<br><strong>{fechas[-1]:%d/%m/%Y}</strong></div>
+          </div>
+          <div style="font-size:.72rem;opacity:.8">Solo calendario. Registra tus pagos manualmente en «Registrar pago».</div>
+        </div>
+        """)
 
 
 def _estilos_dashboard():
@@ -593,6 +600,7 @@ def _estilos_dashboard():
     [class*="st-key-indicador_periodo_total_cobrado"] button,
     [class*="st-key-indicador_periodo_Pagado"] button {border-top: 3px solid #22c55e;}
     [class*="st-key-indicador_caja_gastos"] button {border-top: 3px solid #a78bfa;}
+    [class*="st-key-indicador_periodo_Gastos"] button {border-top: 3px solid #ef4444;}
     [class*="st-key-indicador_periodo_anticipos"] button {border-top: 3px solid #60a5fa;}
     .st-key-tarjeta_favor_cuotas {
         border: 1px solid rgba(148,163,184,.28);
