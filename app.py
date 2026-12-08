@@ -46,6 +46,20 @@ def mostrar_version_app():
 
 aplicar_estilos()
 st.html("""<style>
+/* Tipografia uniforme: conserva Source Sans, la fuente nativa de Streamlit.
+   No se modifican las fuentes de los iconos ni el tamano de los titulos. */
+:root { --app-text-font: "Source Sans", "Source Sans Pro", sans-serif; }
+[data-testid="stAppViewContainer"], [data-testid="stSidebar"],
+[data-testid="stDialog"], [data-testid="stPopoverBody"] {
+    font-family: var(--app-text-font);
+}
+pre, code, pre span,
+[data-testid="stText"], [data-testid="stText"] pre,
+[data-testid="stText"] span,
+[data-testid="stCode"] pre, [data-testid="stCode"] code,
+[data-testid="stCode"] pre span {
+    font-family: var(--app-text-font) !important;
+}
 [class*="st-key-indicador_"] button {height:auto; padding:.42rem .5rem; white-space:normal}
 [class*="st-key-indicador_"] button strong {font-size:1.3rem; line-height:1.35}
 [class*="st-key-pago_venta_"] button p, [class*="st-key-cobro_imp_"] button p {font-size:1.25rem}

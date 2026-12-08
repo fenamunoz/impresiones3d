@@ -29,7 +29,7 @@ from utilidades import formatear_clp
 
 
 def mostrar_resumen():
-    st.subheader("📊 Resumen general · Dashboard V6")
+    st.subheader("📊 Resumen general")
     st.caption("Caja, ventas, producción y cuentas de socios en un solo lugar.")
     _estilos_dashboard()
 
@@ -97,7 +97,11 @@ def mostrar_resumen():
             ("Gastos acumulados", gastos_totales, "gastos"),
         ],
     ):
-        if indicador_ui(col, titulo, formatear_clp(valor), "caja_" + clave):
+        tarjeta = (
+            col.container(key="tarjeta_favor_cuotas", border=True, gap="xxsmall")
+            if clave == "favor" else col
+        )
+        if indicador_ui(tarjeta, titulo, formatear_clp(valor), "caja_" + clave):
             if clave in ("debe", "favor"):
                 lista = [
                     {"Persona": n, "Saldo": formatear_clp(abs(v))}
@@ -127,7 +131,7 @@ def mostrar_resumen():
                     ),
                 )
         if clave == "favor":
-            with col:
+            with tarjeta:
                 _cuotas_impresora_ui()
     st.divider()
 
@@ -533,7 +537,7 @@ def _cuotas_impresora_ui():
         f'<div style="font-size:10px;margin-top:4px;">{meses[fecha.month - 1]}</div></div>'
         for fecha in fechas
     )
-    with st.container(border=True, gap="xxsmall"):
+    with st.popover("Ver detalle cuotas de la impresora"):
         st.markdown("**🖨️ Cuotas de la impresora**")
         st.markdown(f"### {transcurridas} de {len(fechas)} cuotas")
         st.html(f'<div style="display:flex;gap:4px">{segmentos}</div>')
@@ -555,11 +559,12 @@ def _cuotas_impresora_ui():
             st.markdown("**Calendario finalizado**")
         st.caption(f"Última cuota: {fechas[-1]:%d/%m/%Y}")
         st.caption("Solo calendario. Registra tus pagos manualmente en Registrar pago.")
-        with st.popover("Ver calendario"):
-            for i, fecha in enumerate(fechas, 1):
-                estado = "Fecha transcurrida" if fecha < hoy else "Vence hoy" if fecha == hoy else "Por vencer"
-                st.write(f"Cuota {i} · {fecha:%d/%m/%Y} · {estado}")
-            st.caption("El calendario no acredita pagos ni modifica los saldos.")
+        st.divider()
+        st.markdown("**Calendario de vencimientos**")
+        for i, fecha in enumerate(fechas, 1):
+            estado = "Fecha transcurrida" if fecha < hoy else "Vence hoy" if fecha == hoy else "Por vencer"
+            st.write(f"Cuota {i} · {fecha:%d/%m/%Y} · {estado}")
+        st.caption("El calendario no acredita pagos ni modifica los saldos.")
 
 
 def _estilos_dashboard():
@@ -589,6 +594,24 @@ def _estilos_dashboard():
     [class*="st-key-indicador_periodo_Pagado"] button {border-top: 3px solid #22c55e;}
     [class*="st-key-indicador_caja_gastos"] button {border-top: 3px solid #a78bfa;}
     [class*="st-key-indicador_periodo_anticipos"] button {border-top: 3px solid #60a5fa;}
+    .st-key-tarjeta_favor_cuotas {
+        border: 1px solid rgba(148,163,184,.28);
+        border-top: 3px solid #22c55e;
+        border-radius: 12px;
+        background: rgba(148,163,184,.045);
+    }
+    .st-key-tarjeta_favor_cuotas [class*="st-key-indicador_caja_favor"] button {
+        border: 0; background: transparent; min-height: 64px;
+        padding: .2rem .1rem;
+    }
+    .st-key-tarjeta_favor_cuotas [data-testid="stPopover"] {width: 100%;}
+    .st-key-tarjeta_favor_cuotas [data-testid="stPopoverButton"] {
+        width: 100%; border: 0; background: transparent; color: #93c5fd;
+        padding: .15rem .1rem; min-height: 28px; white-space: normal;
+    }
+    .st-key-tarjeta_favor_cuotas [data-testid="stPopoverButton"] p {
+        font-size: .76rem; line-height: 1.2;
+    }
     </style>""")
 
 
@@ -609,13 +632,15 @@ def _datos_graficos(cobradas, pendientes, impresiones, componentes):
 
 def _grafico_blanco(grafico):
     return (grafico.configure_view(stroke=None)
-            .configure_axis(labelColor="white", titleColor="white", labelFontSize=12,
+            .configure_axis(labelColor="white", titleColor="white", labelFont="Source Sans",
+                            titleFont="Source Sans", labelFontSize=12,
                             titleFontSize=12, gridColor="#374151", domainColor="#6b7280",
                             tickColor="#6b7280")
-            .configure_legend(labelColor="white", titleColor="white", labelFontSize=13)
-            .configure_title(color="white")
-            .configure_text(color="#ffffff")
-            .configure(background="transparent"))
+            .configure_legend(labelColor="white", titleColor="white", labelFont="Source Sans",
+                              titleFont="Source Sans", labelFontSize=13)
+            .configure_title(color="white", font="Source Sans")
+            .configure_text(color="#ffffff", font="Source Sans")
+            .configure(background="transparent", font="Source Sans"))
 
 
 def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
