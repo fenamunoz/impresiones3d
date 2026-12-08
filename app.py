@@ -3062,13 +3062,13 @@ def mostrar_bambu():
             foto = portadas.get(k)
             anchos = [0.35, 3.4, 3.6, 1.25, 1, 1.1, 0.65]
             if foto:
-                anchos[:2] = [0.38, 0.25, 3.12]
+                anchos[:3] = [0.86, 0.25, 3.45, 2.79]
             columnas = list(st.columns(anchos, vertical_alignment="center"))
             if foto:
                 from html import escape as escapar_url
                 columnas.pop(0).markdown(
                     f'<img src="{escapar_url(foto, quote=True)}" alt="" loading="lazy" '
-                    'referrerpolicy="no-referrer" style="width:100%;max-width:44px;'
+                    'referrerpolicy="no-referrer" style="width:100%;max-width:84px;background:#d9dce1;'
                     'aspect-ratio:1;object-fit:contain;border-radius:8px;display:block">',
                     unsafe_allow_html=True)
             check, info, destino, aceptar, nueva, cambiar, boton = columnas
