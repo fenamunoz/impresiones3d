@@ -456,6 +456,8 @@ def mostrar_resumen():
             detalle = detalle.loc[detalle["Pago"].eq(filtro_cobro)]
         if detalle.empty:
             st.info("No hay ventas con ese estado en el período seleccionado.")
+        if not detalle.empty:
+            st.caption("Selecciona una fila para ver la impresión en Historial.")
         st.dataframe(
             detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
             column_config={
@@ -468,4 +470,14 @@ def mostrar_resumen():
             },
             hide_index=True,
             use_container_width=True,
+            key="ventas_para_historial",
+            selection_mode="single-row",
+            on_select=lambda: _abrir_venta_historial(detalle["id"].tolist()),
         )
+
+
+def _abrir_venta_historial(ids):
+    filas = st.session_state["ventas_para_historial"]["selection"]["rows"]
+    if filas and 0 <= filas[0] < len(ids):
+        st.session_state["impresion_destacada"] = int(ids[filas[0]])
+        st.session_state["pagina_activa"] = "📋 Historial"

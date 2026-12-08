@@ -170,5 +170,8 @@ if pagina_activa == "💰 Fondo común":
     mostrar_fondo()
 
 
+if pagina_activa != "📋 Historial":
+    st.session_state.pop("impresion_destacada", None)
+
 if pagina_activa == "📋 Historial":
     mostrar_historial()

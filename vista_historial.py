@@ -47,35 +47,49 @@ def mostrar_historial():
     if historial_activo is None:
         historial_activo = HISTORIALES[0]
 
-    tablas = dict(zip(HISTORIALES, (impresiones, pagos, gastos)))
-    extras = {"🖨️ Impresiones": ["Todos", "Venta"], "💳 Pagos": [FONDO], "💸 Gastos": ["Caja común"]}
-    filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
-    persona_filtro = filtro_persona.selectbox(
-        "Persona",
-        [None, *PERSONAS, *extras[historial_activo]],
-        format_func=lambda valor: valor or "Sin filtro",
-        key=f"persona_filtro_{historial_activo}",
-    )
-    desde = filtro_desde.date_input("Desde", value=None, format="DD/MM/YYYY", key="historial_desde")
-    hasta = filtro_hasta.date_input("Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta")
-    if desde and hasta and desde > hasta:
-        st.info("Elige una fecha final igual o posterior a la inicial.")
-        st.stop()
-    visibles = filtrar_historial(
-        tablas[historial_activo], historial_activo, persona_filtro, desde, hasta
-    )
-    if historial_activo == "🖨️ Impresiones":
-        cobro, orden = st.columns(2)
-        estado_cobro = cobro.selectbox(
-            "Estado de pago", ["Todos", "Pendiente de pago", "Pagado"], key="historial_estado_cobro"
+    destacada = st.session_state.get("impresion_destacada")
+    if historial_activo != HISTORIALES[0]:
+        st.session_state.pop("impresion_destacada", None)
+        destacada = None
+    if destacada is not None:
+        st.write(f"**Impresión #{destacada} · Desde Resumen**")
+        st.button("Ver todo el historial", on_click=st.session_state.pop,
+                  args=("impresion_destacada", None))
+        visibles = impresiones.loc[impresiones["id"].eq(destacada)].copy()
+        visibles = filtrar_cobros_historial(visibles, "Todos", "Por fecha")
+        if visibles.empty:
+            st.warning("Esta impresión ya no está disponible.")
+            return
+    else:
+        tablas = dict(zip(HISTORIALES, (impresiones, pagos, gastos)))
+        extras = {"🖨️ Impresiones": ["Todos", "Venta"], "💳 Pagos": [FONDO], "💸 Gastos": ["Caja común"]}
+        filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
+        persona_filtro = filtro_persona.selectbox(
+            "Persona",
+            [None, *PERSONAS, *extras[historial_activo]],
+            format_func=lambda valor: valor or "Sin filtro",
+            key=f"persona_filtro_{historial_activo}",
         )
-        orden_imp = orden.selectbox(
-            "Ordenar por", ["Por fecha", "ID ascendente", "ID descendente"], key="historial_orden_imp"
+        desde = filtro_desde.date_input("Desde", value=None, format="DD/MM/YYYY", key="historial_desde")
+        hasta = filtro_hasta.date_input("Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta")
+        if desde and hasta and desde > hasta:
+            st.info("Elige una fecha final igual o posterior a la inicial.")
+            st.stop()
+        visibles = filtrar_historial(
+            tablas[historial_activo], historial_activo, persona_filtro, desde, hasta
         )
-        visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
-    if visibles.empty and not tablas[historial_activo].empty:
-        st.info("No hay registros que coincidan con estos filtros.")
-        st.stop()
+        if historial_activo == "🖨️ Impresiones":
+            cobro, orden = st.columns(2)
+            estado_cobro = cobro.selectbox(
+                "Estado de pago", ["Todos", "Pendiente de pago", "Pagado"], key="historial_estado_cobro"
+            )
+            orden_imp = orden.selectbox(
+                "Ordenar por", ["Por fecha", "ID ascendente", "ID descendente"], key="historial_orden_imp"
+            )
+            visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
+        if visibles.empty and not tablas[historial_activo].empty:
+            st.info("No hay registros que coincidan con estos filtros.")
+            st.stop()
 
     # -----------------------------------------------------
     # HISTORIAL IMPRESIONES
@@ -142,6 +156,12 @@ def mostrar_historial():
                         editar_impresion_desde_fila(visibles.loc[indice])
                     for celda, valor in zip(celdas[1:-1], fila.iloc[:-1]):
                         celda.text(str(valor))
+
+                    enlace = str(visibles.loc[indice].get("link", "")).strip()
+                    if enlace.lower().startswith(("https://", "http://")):
+                        celdas[4].link_button("Ver modelo ↗", enlace)
+                    elif destacada is not None:
+                        celdas[4].caption("Sin enlace guardado")
 
                     pago = celdas[-1]
                     if fila["Pago"] == "—" or fila["Pago"].startswith("Pedido ·"):
