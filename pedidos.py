@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+
 from conexion import db_pedidos, leer_supabase
 from utilidades import numero_seguro
 
@@ -85,6 +86,9 @@ def ventas_por_pedido(impresiones, pedidos):
     ventas = impresiones.loc[
         impresiones["persona"].eq("Venta") & ~impresiones["producto_pedido_id"].isin(legacy)
     ].copy()
+    ventas["es_pedido_global"] = False
+    clientes = {p["id"]: ped["cliente"] for ped in pedidos for p in ped["productos_pedido"]}
+    ventas["cliente_venta"] = ventas["producto_pedido_id"].map(clientes).fillna("")
     filas = []
     for pedido in pedidos:
         if pedido["destino"] != "Venta" or not pedido["fecha_pago"]:
@@ -96,6 +100,8 @@ def ventas_por_pedido(impresiones, pedidos):
         filas.append(
             dict(
                 id=pedido["id"],
+                es_pedido_global=True,
+                cliente_venta=pedido["cliente"],
                 fecha=pd.Timestamp(pedido["fecha"]),
                 persona="Venta",
                 modelo=f"Pedido #{pedido['id']} · {pedido['cliente']}",

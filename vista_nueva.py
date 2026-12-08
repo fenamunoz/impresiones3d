@@ -4,10 +4,12 @@ from datetime import date
 
 import pandas as pd
 import streamlit as st
+
 from bambu import fecha_bambu, salir_bambu
 from constantes import DESTINOS, PERSONAS
 from controles import marcar_purga_manual, seleccionar_destino
 from impresiones import eliminar_impresion, guardar_impresion
+from interfaz import ayuda_ui, indicador_ui
 from inventario import (
     agrupar_necesidades_inventario,
     cargar_inventario,
@@ -24,6 +26,7 @@ from utilidades import (
     elegir_filamento,
     formatear_clp,
     formatear_duracion,
+    gramos_ui,
     numero_seguro,
     separar_duracion,
     stock_por_color,
@@ -44,7 +47,7 @@ def mostrar_nueva(
     trabajo = st.session_state.get("bambu_activo")
     if trabajo:
         st.info(
-            f"Bambu Lab · {trabajo.get('weight')} g informados. Revisa colores, gramos y tiempo estimado. Purga adicional inicial 0 %."
+            f"Bambu Lab · {gramos_ui(trabajo.get('weight'))} g informados. Revisa colores, gramos y tiempo estimado. Purga adicional inicial 0 %."
         )
         if str(trabajo.get("status")) != "2":
             st.warning(
@@ -121,7 +124,7 @@ def mostrar_nueva(
         if activo.get("anticipadas"):
             st.caption("Pago anticipado. Esta tanda quedará pagada automáticamente.")
         if activo.get("fecha_pago"):
-            st.caption("Este pedido ya se cobró completo. El precio queda como detalle de la impresión.")
+            ayuda_ui("Este pedido ya se cobró completo. El precio queda como detalle de la impresión.")
 
     destino = st.session_state["destino"]
 
@@ -275,7 +278,9 @@ def mostrar_nueva(
                     st.caption(
                         f"Filamento {i + 1} · Origen: {original} ({fila.get('Material original', '')})"
                     )
-                    material, color = elegir_filamento(stock, clave, fila["Material"], fila["Color"])
+                    material, color = elegir_filamento(
+                        stock, clave, fila["Material"], fila["Color"], inventario_actual
+                    )
                     gramos = st.number_input(
                         "Gramos del modelo",
                         min_value=0.0,
@@ -379,8 +384,8 @@ def mostrar_nueva(
                 with consumo_col:
                     st.caption("Consumo de filamento")
                     st.markdown(
-                        f"**{peso_modelo:.0f} g modelo + "
-                        f"{purga_total:.0f} g purga = {consumo_total:.0f} g**"
+                        f"**{gramos_ui(peso_modelo)} g modelo + "
+                        f"{gramos_ui(purga_total)} g purga = {gramos_ui(consumo_total)} g**"
                     )
 
             with col_total:
@@ -413,7 +418,9 @@ def mostrar_nueva(
 
             # ---------------------------------------------------------
             with st.expander("🎨 Usar un solo color para toda la impresión"):
-                material_unico, color_unico = elegir_filamento(stock, f"unico_{version}")
+                material_unico, color_unico = elegir_filamento(
+                    stock, f"unico_{version}", inventario_actual=inventario_actual
+                )
                 if st.button("Aplicar a todos", disabled=not color_unico):
                     nuevo_plan = materiales_reales.copy()
                     nuevo_plan["Material"] = material_unico
@@ -467,13 +474,42 @@ def mostrar_nueva(
             with st.expander("💰 Ver desglose de costos"):
                 d1, d2, d3, d4 = st.columns(4)
                 with d1:
-                    st.metric("🧵 Material del modelo", formatear_clp(costo_material_modelo))
+                    if indicador_ui(
+                        st,
+                        "🧵 Material del modelo",
+                        formatear_clp(costo_material_modelo),
+                        "nuevo_costo_material_modelo",
+                    ):
+                        st.caption(
+                            f"{gramos_ui(peso_modelo)} g × {formatear_clp(precio_filamento_kg)}/kg"
+                        )
                 with d2:
-                    st.metric("⚡ Electricidad", formatear_clp(costo_electricidad))
+                    if indicador_ui(
+                        st,
+                        "⚡ Electricidad",
+                        formatear_clp(costo_electricidad),
+                        "nuevo_costo_electricidad",
+                    ):
+                        st.caption(
+                            f"{formatear_duracion(tiempo_editado)} · {consumo_impresora_w} W · {formatear_clp(precio_kwh)}/kWh"
+                        )
                 with d3:
-                    st.metric("🖨️ Depreciación", formatear_clp(costo_depreciacion))
+                    if indicador_ui(
+                        st,
+                        "🖨️ Depreciación",
+                        formatear_clp(costo_depreciacion),
+                        "nuevo_costo_depreciacion",
+                    ):
+                        st.caption(
+                            f"{formatear_clp(precio_impresora)} / {vida_util_horas} h × {formatear_duracion(tiempo_editado)}"
+                        )
                 with d4:
-                    st.metric("🗑️ Costo de purga", formatear_clp(costo_purga))
+                    if indicador_ui(
+                        st, "🗑️ Costo de purga", formatear_clp(costo_purga), "nuevo_costo_purga"
+                    ):
+                        st.caption(
+                            f"{gramos_ui(purga_total)} g × {formatear_clp(precio_filamento_kg)}/kg"
+                        )
 
             ganancia = 0 if destino_actual == "Todos" else precio_venta_actual - costo_total
             if destino_actual == "Todos":
@@ -481,7 +517,10 @@ def mostrar_nueva(
                     f"Costo compartido entre los cinco: {formatear_clp(costo_total / len(PERSONAS))} por persona (aprox.)."
                 )
             if not activo or destino_actual == "Venta":
-                st.metric("📈 Ganancia estimada", formatear_clp(ganancia))
+                if indicador_ui(st, "📈 Ganancia estimada", formatear_clp(ganancia), "nuevo_ganancia"):
+                    st.caption(
+                        f"Venta {formatear_clp(precio_venta_actual)} − costo {formatear_clp(costo_total)}"
+                    )
 
             st.divider()
             fecha_impresion = st.date_input(

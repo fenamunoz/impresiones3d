@@ -1,10 +1,12 @@
 from datetime import date
 
 import streamlit as st
+
 from bambu import salir_bambu
 from conexion import cargar_configuracion, guardar_configuracion
 from constantes import PAGINA_BAMBU, PAGINA_PEDIDOS
 from estilos import aplicar_estilos
+from interfaz import recordar_ui, transferencia_ui
 from inventario import cargar_inventario, precio_promedio_compras
 from utilidades import formatear_clp, parsear_clp
 from vista_bambu import mostrar_bambu
@@ -20,12 +22,14 @@ st.set_page_config(page_title="Impresiones 3D", page_icon="🖨️", layout="wid
 
 
 aplicar_estilos()
+st.html("""<style>
+[class*="st-key-indicador_"] button {height:auto; padding:.42rem .5rem; white-space:normal}
+[class*="st-key-indicador_"] button strong {font-size:1.3rem; line-height:1.35}
+[class*="st-key-pago_venta_"] button p, [class*="st-key-cobro_imp_"] button p {font-size:1.25rem}
+</style>""")
 
 config_guardada = cargar_configuracion()
-with st.sidebar:
-    st.header("⚙️ Configuración de costos")
-    st.caption("Los montos quedan guardados.")
-
+with st.sidebar.expander("Configuración de costos", icon=":material/settings:"):
     texto_filamento = st.text_input(
         "Filamento ($/kg)",
         value=formatear_clp(config_guardada["precio_filamento_kg"]),
@@ -111,8 +115,14 @@ if st.session_state.pop("volver_bambu", False):
 if st.session_state.pop("volver_a_pedidos", False):
     st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
+transferencia_ui()
+recordar_ui(PAGINAS[0])
 pagina_activa = st.segmented_control(
-    "Navegación", PAGINAS, default=PAGINAS[0], key="pagina_activa", label_visibility="collapsed"
+    "Navegación",
+    PAGINAS,
+    default=None if "pagina_activa" in st.session_state else PAGINAS[0],
+    key="pagina_activa",
+    label_visibility="collapsed",
 )
 
 if pagina_activa is None:

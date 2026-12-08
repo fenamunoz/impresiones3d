@@ -1,6 +1,9 @@
 import pandas as pd
 import streamlit as st
 
+from constantes import PERSONAS
+from interfaz import ver_persona_ui
+
 
 def filas_editables(tabla, registros, tipo, editar):
     anchos = [0.55] + [1.8 if c in ("Concepto", "Nota") else 1 for c in tabla.columns]
@@ -12,12 +15,24 @@ def filas_editables(tabla, registros, tipo, editar):
             registro = registros.loc[indice]
             identificador = int(registro["id"])
             if celdas[0].button(
-                "✏️", key=f"abrir_{tipo}_{identificador}", help=f"Editar {tipo} #{identificador}"
+                "✏️",
+                type="tertiary",
+                key=f"abrir_{tipo}_{identificador}",
+                help=f"Editar {tipo} #{identificador}",
             ):
                 st.session_state.pop(f"confirmar_eliminar_{tipo}_id", None)
                 editar(registro)
-            for celda, valor in zip(celdas[1:], fila):
-                celda.text("" if pd.isna(valor) else str(valor))
+            for celda, (campo, valor) in zip(celdas[1:], fila.items()):
+                if campo in ("Pagó", "Recibió", "Pagado por") and str(valor) in PERSONAS:
+                    celda.button(
+                        str(valor),
+                        type="tertiary",
+                        key=f"socio_mov_{tipo}_{identificador}_{campo}",
+                        on_click=ver_persona_ui,
+                        args=(valor,),
+                    )
+                else:
+                    celda.text("" if pd.isna(valor) else str(valor))
 
 
 def seleccionar_destino(nombre):

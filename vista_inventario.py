@@ -1,15 +1,16 @@
 from datetime import date
-from html import escape
 
 import streamlit as st
+
 from constantes import MATERIALES_FILAMENTO, STOCK_BAJO_G
+from interfaz import ayuda_ui, detalle_ui, indicador_ui
 from inventario import (
     agregar_filamento,
     ajustar_stock_inventario,
     cargar_inventario,
     cargar_movimientos_inventario,
 )
-from utilidades import muestra_color, numero_seguro, stock_por_color
+from utilidades import gramos_ui, muestra_color, numero_seguro, stock_por_color
 
 
 @st.dialog("🔧 Ajustar stock")
@@ -18,11 +19,13 @@ def editar_stock_directo(lotes, material, color, clave):
     saldos = {int(r["id"]): numero_seguro(r["gramos_disponibles"]) for _, r in lotes.iterrows()}
     lote = next(iter(saldos))
     if len(saldos) > 1:
-        st.caption(f"Total disponible entre los {len(saldos)} lotes · {sum(saldos.values()):.2f} g")
+        st.caption(
+            f"Total disponible entre los {len(saldos)} lotes · {gramos_ui(sum(saldos.values()))} g"
+        )
         lote = st.selectbox(
             "Lote que quieres ajustar",
             list(saldos),
-            format_func=lambda n: f"Lote #{n} · {saldos[n]:.2f} g",
+            format_func=lambda n: f"Lote #{n} · {gramos_ui(saldos[n])} g",
             key=f"lote_directo_{clave}",
         )
     with st.form(f"stock_directo_{clave}_{lote}"):
@@ -43,7 +46,7 @@ def editar_stock_directo(lotes, material, color, clave):
 
 def mostrar_inventario(inventario_referencia):
     st.subheader("🧵 Inventario de filamento")
-    st.caption(
+    ayuda_ui(
         "Registra los rollos que compran. Las impresiones descuentan automáticamente "
         "el consumo real (modelo + purga) desde los lotes más antiguos."
     )
@@ -53,14 +56,19 @@ def mostrar_inventario(inventario_referencia):
     total_disponible = inventario["gramos_disponibles"].fillna(0).sum() if not inventario.empty else 0
     total_inicial = inventario["gramos_iniciales"].fillna(0).sum() if not inventario.empty else 0
 
-    i1, i2, i3 = st.columns(3)
+    i1, i3 = st.columns(2)
     with i1:
-        st.metric("Stock disponible", f"{total_disponible / 1000:.2f} kg")
-    with i2:
-        st.metric("Equivalente", f"{total_disponible / 1000:.2f} rollos de 1 kg")
+        if indicador_ui(st, "Stock disponible", gramos_ui(total_disponible) + " g", "stock"):
+            detalle_ui("Lotes disponibles", inventario.loc[inventario["gramos_disponibles"] > 0])
     with i3:
         consumido_hist = max(0.0, total_inicial - total_disponible)
-        st.metric("Consumido / ajustado", f"{consumido_hist / 1000:.2f} kg")
+        if indicador_ui(st, "Consumido / ajustado", gramos_ui(consumido_hist) + " g", "usado"):
+            detalle_ui(
+                "Consumo y ajustes",
+                inventario.assign(
+                    consumo_g=inventario["gramos_iniciales"] - inventario["gramos_disponibles"]
+                ),
+            )
 
     st.divider()
     st.write("### ➕ Agregar compra de filamento")
@@ -131,14 +139,19 @@ def mostrar_inventario(inventario_referencia):
                 f'<span style="display:inline-block;width:0.9em;height:0.9em;border:1px solid #999;'
                 f'border-radius:2px;background-color:{muestra_color(color)}"></span>'
             )
-            columnas[0].markdown(f"{muestra} {escape(color)}", unsafe_allow_html=True)
+            with columnas[0].container(horizontal=True, vertical_alignment="center", gap="xxsmall"):
+                st.markdown(muestra, unsafe_allow_html=True, width="content")
+                if st.button(
+                    color, type="tertiary", key=f"lotes_{color}", help="Ver lotes de este color"
+                ):
+                    detalle_ui(color, inventario.loc[inventario["color"] == color])
             for columna, material in zip(columnas[1:], tipos):
                 cantidad = stock.get((material, color))
                 if cantidad is None:
                     columna.write("—")
                     continue
                 aviso = "⚠️ " if cantidad <= STOCK_BAJO_G else ""
-                texto = f"{aviso}{cantidad:,.0f} g".replace(",", ".")
+                texto = f"{aviso}{gramos_ui(cantidad)} g"
                 if columna.button(
                     texto, key=f"stock_{material}_{color}", help=f"Editar stock de {material} {color}"
                 ):
@@ -169,9 +182,9 @@ def mostrar_inventario(inventario_referencia):
             "Impresión",
             "Detalle",
         ]
+        tabla_mov["Movimiento (g)"] = tabla_mov["Movimiento (g)"].map(gramos_ui)
         st.dataframe(
             tabla_mov,
             use_container_width=True,
             hide_index=True,
-            column_config={"Movimiento (g)": st.column_config.NumberColumn(format="%+.0f g")},
         )

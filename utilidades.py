@@ -1,8 +1,9 @@
 import re
-from html import escape
 
 import pandas as pd
 import streamlit as st
+
+from interfaz import detalle_ui
 
 
 def formatear_clp(valor):
@@ -46,11 +47,19 @@ def cambiar_velocidad_impresion(link):
 
 
 def formatear_duracion(horas_decimal):
-    """Ej.: 2.9 -> '2 horas, 54 minutos'."""
     horas, minutos = separar_duracion(horas_decimal)
-    texto_horas = f"{horas} hora" if horas == 1 else f"{horas} horas"
-    texto_minutos = f"{minutos} minuto" if minutos == 1 else f"{minutos} minutos"
-    return f"{texto_horas}, {texto_minutos}"
+    return " ".join(
+        x for x in (f"{horas} h" if horas else "", f"{minutos} min" if minutos or not horas else "") if x
+    )
+
+
+def gramos_ui(valor):
+    if pd.isna(valor) or str(valor).strip() == "":
+        return "—"
+    try:
+        return f"{float(valor):.6f}".rstrip("0").rstrip(".").replace(".", ",")
+    except (TypeError, ValueError):
+        return "—"
 
 
 def formatear_campo_clp(clave):
@@ -137,7 +146,7 @@ def marcar_filamento(clave, opcion):
     st.session_state[clave] = opcion
 
 
-def elegir_filamento(stock, clave, material="", color=""):
+def elegir_filamento(stock, clave, material="", color="", inventario_actual=None):
     tipos = ["PLA", *sorted({familia_filamento(m) for m, _ in stock} - {"PLA", GENERICO}), GENERICO]
     inicial = familia_filamento(material)
     tipo = st.selectbox(
@@ -180,14 +189,23 @@ def elegir_filamento(stock, clave, material="", color=""):
                 etiqueta = otro
             else:
                 swatch = muestra_color(c)
-                st.markdown(
-                    f'<span style="display:inline-block;width:14px;height:14px;border:1px solid #999;'
-                    f'border-radius:2px;background:{swatch}"></span> {escape(c)}',
-                    unsafe_allow_html=True,
-                )
-                etiqueta = (
-                    "Elegir" if tipo == GENERICO else f"{m} · {stock[opcion]:,.0f} g".replace(",", ".")
-                )
+                with st.container(horizontal=True, vertical_alignment="center", gap="xxsmall"):
+                    st.markdown(
+                        f'<span style="display:inline-block;width:14px;height:14px;border:1px solid #999;border-radius:2px;background:{swatch}"></span>',
+                        unsafe_allow_html=True,
+                        width="content",
+                    )
+                    if tipo == GENERICO:
+                        st.text(c)
+                    elif st.button(
+                        c,
+                        type="tertiary",
+                        key=f"color_lote_{seleccion}_{m}_{c}",
+                        help="Ver lotes en inventario",
+                    ):
+                        inv = inventario_actual
+                        detalle_ui(f"{m} · {c}", inv.loc[(inv["color"] == c) & (inv["material"] == m)])
+                etiqueta = "Elegir" if tipo == GENERICO else f"{m} · {gramos_ui(stock[opcion])} g"
             st.button(
                 ("✓ " if actual == opcion else "") + etiqueta,
                 key=f"{seleccion}_{m}_{c}",

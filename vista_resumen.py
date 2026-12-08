@@ -3,12 +3,23 @@ from datetime import date, timedelta
 import altair as alt
 import pandas as pd
 import streamlit as st
-from constantes import AZUL, PERSONAS, VERDE
+
+from constantes import AZUL, FONDO, PERSONAS, VERDE
 from cuentas import (
     calcular_saldo_caja,
     consumos_por_socio,
     efectos_gastos_por_persona,
+    personas_reparto_gasto,
     total_ventas_cobradas,
+)
+from interfaz import (
+    ayuda_ui,
+    coincide_ui,
+    detalle_ui,
+    indicador_ui,
+    navegar_ui,
+    ver_cliente_ui,
+    ver_persona_ui,
 )
 from pedidos import anticipos_abiertos, pedidos_guardados, ventas_por_pedido
 from registros import cargar_gastos, cargar_impresiones, cargar_pagos
@@ -70,65 +81,93 @@ def mostrar_resumen():
 
     st.write("### 💼 Caja común")
 
-    caja1, caja2, caja3, caja4, caja5 = st.columns(5)
-
-    with caja1:
-        st.metric("💰 Saldo en caja", formatear_clp(saldo_caja))
-
-    with caja2:
-        st.metric("💳 Por cobrar a socios", formatear_clp(por_cobrar_total))
-
-    with caja3:
-        st.metric("↩️ A favor de socios", formatear_clp(a_favor_total))
-
-    with caja4:
-        st.metric("🛍️ Ventas cobradas", formatear_clp(ingresos_ventas_totales))
-
-    with caja5:
-        st.metric("💸 Gastos acumulados", formatear_clp(gastos_totales))
-
-    st.caption(
-        "Saldo en caja = pagos al fondo + ventas cobradas - gastos "
-        "pagados directamente desde la caja común."
-    )
-
+    columnas = st.columns(5)
+    for col, (titulo, valor, clave) in zip(
+        columnas,
+        [
+            ("Saldo en caja", saldo_caja, "caja"),
+            ("Por cobrar a socios", por_cobrar_total, "debe"),
+            ("A favor de socios", a_favor_total, "favor"),
+            ("Ventas cobradas", ingresos_ventas_totales, "ventas"),
+            ("Gastos acumulados", gastos_totales, "gastos"),
+        ],
+    ):
+        if indicador_ui(col, titulo, formatear_clp(valor), "caja_" + clave):
+            if clave in ("debe", "favor"):
+                lista = [
+                    {"Persona": n, "Saldo": formatear_clp(abs(v))}
+                    for n, v in saldos_socios.items()
+                    if (v > 0 if clave == "debe" else v < 0)
+                ]
+                detalle_ui(titulo, pd.DataFrame(lista))
+            elif clave == "gastos":
+                detalle_ui(titulo, gastos)
+            else:
+                conceptos = {
+                    "Impresiones cobradas": total_ventas_cobradas(impresiones),
+                    "Anticipos abiertos": anticipos_abiertos(pedidos),
+                    "Pedidos con cobro global": sum(p["total"] for p in pedidos if p["fecha_pago"]),
+                }
+                if clave == "caja":
+                    conceptos["Pagos al fondo"] = pagos.loc[
+                        pagos["destinatario"] == FONDO, "monto"
+                    ].sum()
+                    conceptos["Gastos de caja"] = -gastos.loc[
+                        gastos["pagado_por"] == "Caja común", "monto"
+                    ].sum()
+                detalle_ui(
+                    titulo,
+                    pd.DataFrame(
+                        [{"Concepto": k, "Monto": formatear_clp(v)} for k, v in conceptos.items()]
+                    ),
+                )
     st.divider()
 
     # -----------------------------------------------------
     # FILTRO DE PERÍODO
     # -----------------------------------------------------
 
-    periodo = st.selectbox(
-        "Periodo", ["Todo", "Este mes", "Mes pasado", "Últimos 30 días", "Personalizado"]
-    )
+    with st.expander("Período", icon=":material/filter_alt:"):
+        periodo = st.selectbox(
+            "Periodo",
+            ["Todo", "Este mes", "Mes pasado", "Últimos 30 días", "Personalizado"],
+            key="resumen_periodo",
+        )
 
-    hoy = date.today()
-    fecha_inicio = None
-    fecha_fin = None
+        hoy = date.today()
+        fecha_inicio = None
+        fecha_fin = None
 
-    if periodo == "Este mes":
-        fecha_inicio = date(hoy.year, hoy.month, 1)
-        fecha_fin = hoy
+        if periodo == "Este mes":
+            fecha_inicio = date(hoy.year, hoy.month, 1)
+            fecha_fin = hoy
 
-    elif periodo == "Mes pasado":
-        primer_dia_mes = date(hoy.year, hoy.month, 1)
-        ultimo_dia_anterior = primer_dia_mes - timedelta(days=1)
-        fecha_inicio = date(ultimo_dia_anterior.year, ultimo_dia_anterior.month, 1)
-        fecha_fin = ultimo_dia_anterior
+        elif periodo == "Mes pasado":
+            primer_dia_mes = date(hoy.year, hoy.month, 1)
+            ultimo_dia_anterior = primer_dia_mes - timedelta(days=1)
+            fecha_inicio = date(ultimo_dia_anterior.year, ultimo_dia_anterior.month, 1)
+            fecha_fin = ultimo_dia_anterior
 
-    elif periodo == "Últimos 30 días":
-        fecha_inicio = hoy - timedelta(days=29)
-        fecha_fin = hoy
+        elif periodo == "Últimos 30 días":
+            fecha_inicio = hoy - timedelta(days=29)
+            fecha_fin = hoy
 
-    elif periodo == "Personalizado":
-        f1, f2 = st.columns(2)
+        elif periodo == "Personalizado":
+            f1, f2 = st.columns(2)
 
-        with f1:
-            fecha_inicio = st.date_input("Desde", value=hoy.replace(day=1), format="DD/MM/YYYY")
+            with f1:
+                fecha_inicio = st.date_input(
+                    "Desde", key="resumen_desde", value=hoy.replace(day=1), format="DD/MM/YYYY"
+                )
 
-        with f2:
-            fecha_fin = st.date_input("Hasta", value=hoy, format="DD/MM/YYYY")
+            with f2:
+                fecha_fin = st.date_input("Hasta", key="resumen_hasta", value=hoy, format="DD/MM/YYYY")
 
+    if fecha_inicio and fecha_fin:
+        if fecha_inicio > fecha_fin:
+            st.warning("Revisa las fechas del período.")
+            return
+        st.caption(f"{fecha_inicio:%d/%m/%Y} – {fecha_fin:%d/%m/%Y}")
     impresiones_periodo = impresiones.copy()
     pagos_periodo = pagos.copy()
     gastos_periodo = gastos.copy()
@@ -156,42 +195,131 @@ def mostrar_resumen():
     if fecha_inicio and fecha_fin and not ventas_periodo.empty:
         ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
 
-    st.write("### Desglose del período")
-    st.caption(
-        "Las ventas se agrupan por fecha de impresión o pedido y estado de pago actual. "
-        "Los anticipos abiertos se incluyen en la caja acumulada."
+    st.write("### Actividad del período")
+    ayuda_ui(
+        "Las ventas se agrupan por fecha de impresión o pedido y estado de pago actual. Los anticipos abiertos se incluyen en caja."
     )
     pagadas = ventas_periodo["pago_validado"].fillna(False).eq(True)
-    cobradas = ventas_periodo.loc[pagadas]
-    pendientes = ventas_periodo.loc[~pagadas]
-    col_pagadas, col_pendientes, col_gastos = st.columns(3)
-    for columna, titulo, grupo in [
-        (col_pagadas, "Ventas pagadas", cobradas),
-        (col_pendientes, "Ventas pendientes de pago", pendientes),
-    ]:
-        with columna.container(border=True):
-            precios = pd.to_numeric(grupo["precio_venta"], errors="coerce")
-            costos = pd.to_numeric(grupo["costo_total"], errors="coerce")
-            st.metric(titulo, formatear_clp(precios.sum()))
-            st.caption(f"{len(grupo)} registros · Costo de venta {formatear_clp(costos.sum())}")
-            if precios.isna().any() or costos.isna().any():
-                st.caption("Totales parciales por datos faltantes de precio o costo.")
+    cobradas, pendientes = ventas_periodo.loc[pagadas], ventas_periodo.loc[~pagadas]
+    for col, (titulo, grupo, estado) in zip(
+        st.columns(3),
+        [
+            ("Ventas pagadas", cobradas, "Pagado"),
+            ("Pendiente de cobro", pendientes, "Pendiente de pago"),
+            ("Gastos e insumos", gastos_periodo, "Gastos"),
+        ],
+    ):
+        campo = "monto" if estado == "Gastos" else "precio_venta"
+        if indicador_ui(col, titulo, formatear_clp(grupo[campo].sum()), "periodo_" + estado):
+            if estado == "Gastos":
+                detalle_ui(titulo, grupo)
             else:
-                st.write(f"**Margen bruto** · {formatear_clp(precios.sum() - costos.sum())}")
+                seleccionar_ventas_ui(estado)
+    if ventas_periodo[["precio_venta", "costo_total"]].isna().any().any():
+        st.caption("Totales parciales por datos faltantes de precio o costo.")
+    total_periodo = ventas_periodo["precio_venta"].sum()
+    if total_periodo > 0 and 0 <= cobradas["precio_venta"].sum() <= total_periodo:
+        avance = float(cobradas["precio_venta"].sum() / total_periodo)
+        st.progress(avance, text=f"{avance:.1%} cobrado")
+    # VENTAS DEL PERÍODO
+    # -----------------------------------------------------
 
-    categorias = gastos_periodo["categoria"].fillna("Sin categoría").replace("", "Sin categoría")
-    por_categoria = gastos_periodo.groupby(categorias)["monto"].sum().sort_values(ascending=False)
-    with col_gastos.container(border=True):
-        st.metric("Gastos e insumos", formatear_clp(gastos_periodo["monto"].sum()))
-        st.write(
-            f"**Filamento / insumos** · {formatear_clp(por_categoria.get('Filamento / insumos', 0))}"
+    anticipos = [
+        dict(
+            Cliente=ped["cliente"],
+            Producto=p["nombre"],
+            Fecha=p["fecha_anticipo"],
+            Monto=p["anticipadas"] * p["precio_unitario"],
         )
-        for categoria, monto in por_categoria.items():
-            if categoria != "Filamento / insumos":
-                st.write(f"{categoria} · {formatear_clp(monto)}")
+        for ped in pedidos
+        for p in ped["productos_pedido"]
+        if p.get("anticipadas")
+        and (
+            not fecha_inicio
+            or not fecha_fin
+            or fecha_inicio <= date.fromisoformat(p["fecha_anticipo"]) <= fecha_fin
+        )
+    ]
+    if anticipos:
+        if indicador_ui(
+            st, "Anticipos por imprimir", formatear_clp(sum(x["Monto"] for x in anticipos)), "anticipos"
+        ):
+            st.session_state["ver_anticipos"] = not st.session_state.get("ver_anticipos")
+        if st.session_state.get("ver_anticipos"):
+            for n, anticipo in enumerate(anticipos):
+                c, d, e = st.columns([1, 3, 1])
+                nombre = anticipo["Cliente"]
+                c.button(
+                    nombre, key=f"ant_{n}", type="tertiary", on_click=ver_cliente_ui, args=(nombre,)
+                )
+                d.text(f"{anticipo['Producto']} · {anticipo['Fecha']}")
+                e.text(formatear_clp(anticipo["Monto"]))
+    total_ventas = ventas_periodo["precio_venta"].sum() if not ventas_periodo.empty else 0
+
+    costo_ventas = ventas_periodo["costo_total"].sum() if not ventas_periodo.empty else 0
+
+    ganancia_ventas = ventas_periodo["ganancia"].sum() if not ventas_periodo.empty else 0
+
+    cantidad_ventas = len(ventas_periodo)
+
+    for col, (titulo, valor) in zip(
+        st.columns(4),
+        [
+            ("Ventas", str(cantidad_ventas)),
+            ("Monto vendido", formatear_clp(total_ventas)),
+            ("Costo de ventas", formatear_clp(costo_ventas)),
+            ("Ganancia", formatear_clp(ganancia_ventas)),
+        ],
+    ):
+        if indicador_ui(col, titulo, valor, "ventas_" + titulo):
+            seleccionar_ventas_ui("Todos")
+    if ventas_periodo.empty:
+        st.info("No hay ventas en el período seleccionado.")
+    elif st.session_state.get("resumen_detalle"):
+        st.button(
+            "Ocultar detalle ×",
+            type="tertiary",
+            on_click=st.session_state.update,
+            args=({"resumen_detalle": False},),
+        )
+        consulta = st.text_input(
+            "Buscar venta", placeholder="ID, modelo o cliente", key="buscar_ui_ventas"
+        )
+        filtro_cobro = st.segmented_control(
+            "Estado de pago",
+            ["Todos", "Pagado", "Pendiente de pago"],
+            default=None if "resumen_estado_venta" in st.session_state else "Todos",
+            key="resumen_estado_venta",
+        )
+        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
+        detalle["Pago"] = (
+            detalle["pago_validado"]
+            .eq(True)
+            .fillna(False)
+            .map({True: "Pagado", False: "Pendiente de pago"})
+        )
+        if filtro_cobro in ("Pagado", "Pendiente de pago"):
+            detalle = detalle.loc[detalle["Pago"].eq(filtro_cobro)]
+        if consulta.strip() and not detalle.empty:
+            detalle = detalle.loc[
+                detalle.apply(
+                    lambda r: coincide_ui(consulta, [r["id"]], [r["modelo"], r["cliente_venta"]]), axis=1
+                )
+            ]
+        if not detalle.empty and (
+            detalle["precio_venta"].isna().any() or detalle["costo_total"].isna().any()
+        ):
+            st.warning("Totales parciales. Hay ventas sin precio o costo.")
+        if detalle.empty:
+            st.info("No hay ventas que coincidan con los filtros.")
+        else:
+            st.caption(
+                f"{len(detalle)} registros · Costo {formatear_clp(detalle['costo_total'].sum())} · Margen {formatear_clp(detalle['precio_venta'].sum() - detalle['costo_total'].sum())}"
+            )
+            _mostrar_filas_ventas(detalle)
 
     st.write("#### Costos de producción de todas las impresiones")
-    st.caption(
+    ayuda_ui(
         "Incluye ventas, impresiones personales y trabajos para Todos, según la fecha de impresión."
     )
     componentes = {
@@ -201,18 +329,13 @@ def mostrar_resumen():
         "Costo registrado": "costo_total",
     }
     for columna, (nombre, campo) in zip(st.columns(4), componentes.items()):
-        columna.metric(
-            nombre, formatear_clp(pd.to_numeric(impresiones_periodo[campo], errors="coerce").sum())
-        )
-    costos_registrados = pd.to_numeric(impresiones_periodo["costo_total"], errors="coerce").fillna(0)
-    destinos = impresiones_periodo["persona"]
-    ventas_imp = destinos.eq("Venta").fillna(False)
-    comunes_imp = destinos.eq("Todos").fillna(False)
-    st.caption(
-        f"Ventas · {formatear_clp(costos_registrados[ventas_imp].sum())}   |   "
-        f"Personales · {formatear_clp(costos_registrados[~(ventas_imp | comunes_imp)].sum())}   |   "
-        f"Todos · {formatear_clp(costos_registrados[comunes_imp].sum())}"
-    )
+        if indicador_ui(
+            columna,
+            nombre,
+            formatear_clp(pd.to_numeric(impresiones_periodo[campo], errors="coerce").sum()),
+            "prod_" + campo,
+        ):
+            detalle_ui(nombre, impresiones_periodo[["id", "fecha", "persona", "modelo", campo]])
     st.divider()
 
     efectos_periodo = efectos_gastos_por_persona(gastos_periodo)
@@ -264,11 +387,6 @@ def mostrar_resumen():
     # -----------------------------------------------------
 
     st.write("### 👥 Cuenta de cada uno")
-    st.caption(
-        "El período muestra impresiones, gastos repartidos, "
-        "pagos y adelantos. El consumo incluye un quinto de las impresiones para Todos. El saldo total considera todo el historial."
-    )
-
     columnas = st.columns(len(PERSONAS))
 
     for i, persona in enumerate(PERSONAS):
@@ -277,37 +395,37 @@ def mostrar_resumen():
         saldo_acumulado = fila["Saldo acumulado"]
 
         with columnas[i]:
-            st.write(f"### {persona}")
-
-            st.metric("Impresiones", formatear_clp(fila["Consumido periodo"]))
-
-            st.metric("Gastos comunes", formatear_clp(fila["Gastos periodo"]))
-
-            st.metric(
-                "Pagado / adelantado", formatear_clp(fila["Pagado periodo"] + fila["Adelantos periodo"])
+            st.button(
+                f"**{persona}**",
+                type="tertiary",
+                key=f"socio_{persona}",
+                on_click=ver_persona_ui,
+                args=(persona,),
+                help="Abrir historial personal",
             )
-
-            if fila["Recibido periodo"]:
-                st.metric("Recibido de socios", formatear_clp(fila["Recibido periodo"]))
-
-            if saldo_acumulado > 0:
-                st.error("Saldo total: Debe " + formatear_clp(saldo_acumulado))
-
-            elif saldo_acumulado < 0:
-                st.success("Saldo total: A favor " + formatear_clp(abs(saldo_acumulado)))
-
-            else:
-                st.success("Saldo total: Al día ✅")
-
+            cargos = fila["Consumido periodo"] + fila["Gastos periodo"] + fila["Recibido periodo"]
+            abonos = fila["Pagado periodo"] + fila["Adelantos periodo"]
+            st.progress(
+                min(1.0, max(0.0, float(abonos / cargos))) if cargos > 0 else 0.0,
+                text=f"{formatear_clp(abonos)} de {formatear_clp(cargos)}"
+                if cargos > 0
+                else "Sin cargos del período",
+            )
+            etiqueta = (
+                "Debe " if saldo_acumulado > 0 else "A favor " if saldo_acumulado < 0 else "Al día"
+            )
+            if saldo_acumulado:
+                etiqueta += formatear_clp(abs(saldo_acumulado))
+            if st.button(
+                etiqueta, key=f"cuenta_{persona}", type="tertiary", help="Ver movimientos acumulados"
+            ):
+                cuenta_ui(persona, impresiones, gastos, pagos, saldo_acumulado)
+    ayuda_ui(
+        "La barra compara pagos y adelantos con los cargos del período. El saldo considera todo el historial. Selecciona el saldo para ver sus movimientos."
+    )
     # -----------------------------------------------------
     # GRÁFICO SUPERPUESTO
     # -----------------------------------------------------
-
-    st.write("### 📊 Costo vs pagos del período")
-    st.caption(
-        "Azul = cargos del período (impresiones, gastos y pagos recibidos de socios). "
-        "Verde = pagos y adelantos."
-    )
 
     base = df_resumen.copy()
 
@@ -370,114 +488,97 @@ def mostrar_resumen():
 
     grafico = (barras_costo + barras_pago + etiquetas).properties(height=360)
 
-    st.altair_chart(grafico, use_container_width=True)
+    with st.expander("Comparar cargos y pagos del período"):
+        st.altair_chart(grafico, use_container_width=True)
 
-    # -----------------------------------------------------
-    # VENTAS DEL PERÍODO
-    # -----------------------------------------------------
 
-    st.write("### 🛍️ Ventas")
-
-    anticipos = [
-        dict(
-            Cliente=ped["cliente"],
-            Producto=p["nombre"],
-            Fecha=p["fecha_anticipo"],
-            Monto=p["anticipadas"] * p["precio_unitario"],
-        )
-        for ped in pedidos
-        for p in ped["productos_pedido"]
-        if p.get("anticipadas")
-        and (
-            not fecha_inicio
-            or not fecha_fin
-            or fecha_inicio <= date.fromisoformat(p["fecha_anticipo"]) <= fecha_fin
-        )
-    ]
-    if anticipos:
-        st.write(
-            "**Anticipos por imprimir · " + formatear_clp(sum(x["Monto"] for x in anticipos)) + "**"
-        )
-        st.caption("Ya incluidos en caja. Se incorporan a las ventas al imprimir.")
-        st.dataframe(pd.DataFrame(anticipos), hide_index=True)
-    st.caption(
-        "Cada impresión aparece con su precio y estado de cobro. Los pedidos cobrados completos antes de este cambio conservan su registro original."
+def _abrir_venta_historial(identificador):
+    navegar_ui(
+        "📋 Historial", {"impresion_destacada": identificador, "historial_activo": "🖨️ Impresiones"}
     )
 
-    total_ventas = ventas_periodo["precio_venta"].sum() if not ventas_periodo.empty else 0
 
-    costo_ventas = ventas_periodo["costo_total"].sum() if not ventas_periodo.empty else 0
+def _mostrar_filas_ventas(detalle):
+    anchos = [0.7, 0.5, 1.2, 3.6, 1.3, 1, 1, 1.5]
+    titulos = ["ID", "Fecha", "Modelo", "Precio de venta", "Costo", "Ganancia", "Pago"]
+    with st.container(border=True, gap="xxsmall"):
+        for celda, titulo in zip(st.columns(anchos, gap="small")[1:], titulos):
+            celda.markdown(f"**{titulo}**")
+        for _, fila in detalle.iterrows():
+            identificador = int(fila["id"])
+            celdas = st.columns(anchos, gap="small", vertical_alignment="center")
+            global_ui = bool(fila.get("es_pedido_global", False))
+            cliente = fila.get("cliente_venta", "")
+            celdas[0].button(
+                "Ir a →",
+                type="tertiary",
+                key=f"ir_venta_{global_ui}_{identificador}",
+                help="Ver pedido" if global_ui else f"Ver impresión #{identificador} en Historial",
+                on_click=ver_cliente_ui if global_ui else _abrir_venta_historial,
+                args=(cliente, identificador) if global_ui else (identificador,),
+            )
+            fecha = fila["fecha"]
+            valores = [
+                identificador,
+                fecha.strftime("%d/%m/%Y") if pd.notna(fecha) else "—",
+                fila["modelo"],
+                *(
+                    formatear_clp(fila[k]) if pd.notna(fila[k]) else "—"
+                    for k in ("precio_venta", "costo_total", "ganancia")
+                ),
+                fila["Pago"],
+            ]
+            for celda, valor in zip(celdas[1:], valores):
+                celda.text(str(valor))
+            if cliente:
+                celdas[3].button(
+                    cliente,
+                    key=f"cli_{global_ui}_{identificador}",
+                    type="tertiary",
+                    on_click=ver_cliente_ui,
+                    args=(cliente,),
+                    help="Ver pedidos del cliente",
+                )
 
-    ganancia_ventas = ventas_periodo["ganancia"].sum() if not ventas_periodo.empty else 0
 
-    cantidad_ventas = len(ventas_periodo)
+def seleccionar_ventas_ui(estado):
+    st.session_state.update(resumen_detalle=True, resumen_estado_venta=estado, buscar_ui_ventas="")
 
-    v1, v2, v3, v4 = st.columns(4)
 
-    with v1:
-        st.metric("Ventas", cantidad_ventas)
-
-    with v2:
-        st.metric("Monto vendido", formatear_clp(total_ventas))
-
-    with v3:
-        st.metric("Costo", formatear_clp(costo_ventas))
-
-    with v4:
-        st.metric("Ganancia", formatear_clp(ganancia_ventas))
-
-    st.write("#### Detalle de ventas")
-    if ventas_periodo.empty:
-        st.info("No hay ventas en el período seleccionado.")
-    else:
-        cobrado = total_ventas_cobradas(ventas_periodo)
-        cobros, por_cobrar = st.columns(2)
-        with cobros.container(border=True):
-            st.metric("🟢 Cobrado de las ventas", formatear_clp(cobrado))
-        with por_cobrar.container(border=True):
-            st.metric("🟠 Pendiente de cobro", formatear_clp(total_ventas - cobrado))
-        if total_ventas > 0 and 0 <= cobrado <= total_ventas:
-            avance = float(cobrado / total_ventas)
-            st.progress(avance, text=f"{avance:.1%} cobrado de {formatear_clp(total_ventas)} vendidos")
-        filtro_cobro = st.segmented_control(
-            "Estado de pago",
-            ["Todos", "Pagado", "Pendiente de pago"],
-            default="Todos",
-            key="resumen_estado_venta",
+@st.dialog("Cuenta personal", width="large")
+def cuenta_ui(persona, impresiones, gastos, pagos, saldo):
+    st.subheader(f"{persona} · Saldo acumulado {formatear_clp(saldo)}")
+    ayuda_ui(
+        "Los pagos se aplican al saldo general. Cada impresión para Todos se divide entre los socios."
+    )
+    filas = []
+    for _, r in impresiones[impresiones["persona"].isin([persona, "Todos"])].iterrows():
+        parte = len(PERSONAS) if r["persona"] == "Todos" else 1
+        filas.append(
+            (
+                r["fecha"],
+                f"#{r['id']} · {r['modelo']}" + (" · Todos" if parte > 1 else ""),
+                r["costo_total"] / parte,
+                0,
+            )
         )
-        detalle = ventas_periodo.sort_values(["fecha", "id"], ascending=False).copy()
-        detalle["Pago"] = (
-            detalle["pago_validado"]
-            .eq(True)
-            .fillna(False)
-            .map({True: "Pagado", False: "Pendiente de pago"})
-        )
-        if filtro_cobro in ("Pagado", "Pendiente de pago"):
-            detalle = detalle.loc[detalle["Pago"].eq(filtro_cobro)]
-        if detalle.empty:
-            st.info("No hay ventas con ese estado en el período seleccionado.")
-        if not detalle.empty:
-            st.caption("Selecciona una fila para ver la impresión en Historial.")
-        st.dataframe(
-            detalle[["id", "fecha", "modelo", "precio_venta", "costo_total", "ganancia", "Pago"]],
-            column_config={
-                "id": "ID",
-                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
-                "modelo": "Modelo",
-                "precio_venta": st.column_config.NumberColumn("Precio de venta", format="$ %d"),
-                "costo_total": st.column_config.NumberColumn("Costo", format="$ %d"),
-                "ganancia": st.column_config.NumberColumn("Ganancia", format="$ %d"),
-            },
-            hide_index=True,
-            use_container_width=True,
-            key="ventas_para_historial",
-            selection_mode="single-row",
-            on_select=lambda: _abrir_venta_historial(detalle["id"].tolist()),
-        )
-
-
-def _abrir_venta_historial(ids):
-    filas = st.session_state["ventas_para_historial"]["selection"]["rows"]
-    if filas and 0 <= filas[0] < len(ids):
-        st.session_state["impresion_destacada"] = int(ids[filas[0]])
-        st.session_state["pagina_activa"] = "📋 Historial"
+    for _, r in gastos.iterrows():
+        grupo = personas_reparto_gasto(r)
+        cargo = r["monto"] / len(grupo) if persona in grupo else 0
+        abono = r["monto"] if r["pagado_por"] == persona else 0
+        if cargo or abono:
+            filas.append((r["fecha"], r["concepto"], cargo, abono))
+    for _, r in pagos.iterrows():
+        if persona in (r["persona"], r["destinatario"]):
+            filas.append(
+                (
+                    r["fecha"],
+                    f"{r['persona']} → {r['destinatario']}",
+                    r["monto"] if persona == r["destinatario"] else 0,
+                    r["monto"] if persona == r["persona"] else 0,
+                )
+            )
+    detalle_ui_df = pd.DataFrame(filas, columns=["Fecha", "Movimiento", "Cargo", "Abono"]).sort_values(
+        "Fecha", ascending=False
+    )
+    st.dataframe(detalle_ui_df, hide_index=True, width="stretch")

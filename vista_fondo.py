@@ -1,8 +1,11 @@
 from datetime import date
 
+import pandas as pd
 import streamlit as st
-from constantes import CATEGORIAS_GASTO, PERSONAS, TIPOS_REPARTO
+
+from constantes import CATEGORIAS_GASTO, FONDO, PERSONAS, TIPOS_REPARTO
 from cuentas import calcular_saldo_caja
+from interfaz import ayuda_ui, detalle_ui, indicador_ui
 from registros import cargar_gastos, cargar_impresiones, cargar_pagos, guardar_gasto
 from utilidades import formatear_clp
 
@@ -15,9 +18,22 @@ def mostrar_fondo():
     gastos_fondo = cargar_gastos()
     saldo_fondo_actual = calcular_saldo_caja(impresiones_fondo, pagos_fondo, gastos_fondo)
 
-    st.metric("💰 Saldo disponible en fondo común", formatear_clp(saldo_fondo_actual))
+    if indicador_ui(
+        st, "Saldo disponible en fondo común", formatear_clp(saldo_fondo_actual), "saldo_fondo"
+    ):
+        aportes = pagos_fondo.loc[pagos_fondo["destinatario"] == FONDO, "monto"].sum()
+        gastos = gastos_fondo.loc[gastos_fondo["pagado_por"] == "Caja común", "monto"].sum()
+        detalle_ui(
+            "Fondo común",
+            pd.DataFrame(
+                {
+                    "Concepto": ["Aportes", "Ventas y anticipos", "Gastos de caja"],
+                    "Monto": [aportes, saldo_fondo_actual + gastos - aportes, -gastos],
+                }
+            ),
+        )
 
-    st.caption(
+    ayuda_ui(
         "Registra compras, mantenciones, repuestos u otros gastos. "
         "Si el fondo común no alcanza, la app no permitirá cargar el gasto "
         "a la caja: tendrás que repartirlo o registrar aportes primero."

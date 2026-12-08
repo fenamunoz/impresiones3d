@@ -4,9 +4,11 @@ from uuid import uuid4
 
 import pandas as pd
 import streamlit as st
+
 from conexion import db_pedidos
 from constantes import PAGINA_PEDIDOS, PERSONAS
 from impresiones import cambiar_pago_venta
+from interfaz import ayuda_ui, coincide_ui, ver_cliente_ui
 from pedidos import (
     anticipar,
     guardar_precio_fila,
@@ -155,7 +157,7 @@ def nuevo_pedido(lista_pedidos):
     if len(anteriores) < len(coincidencias):
         st.caption("Los pedidos antiguos cerrados con un pago global no admiten filas nuevas.")
     if elegido:
-        st.caption(
+        ayuda_ui(
             "Se conservan las fechas y los pagos del pedido anterior. Agrega solo los productos nuevos."
         )
     fecha = (
@@ -163,7 +165,7 @@ def nuevo_pedido(lista_pedidos):
         if personal or elegido
         else st.date_input("Entrega acordada (opcional)", value=None, format="DD/MM/YYYY")
     )
-    st.caption(
+    ayuda_ui(
         "Pega un link o escribe el ID numérico del modelo de MakerWorld por fila. Puedes dejar la cantidad vacía si es una unidad."
     )
     tabla = pd.DataFrame([dict(Link="", Producto="", Cantidad=1, Indicaciones="")])
@@ -427,17 +429,33 @@ def registrar_pago_fila(imp):
 
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
-    nuevo, tipo, estado_filtro = st.columns([1.2, 1.2, 2.4], vertical_alignment="bottom")
+    nuevo, buscar = st.columns([1, 2], vertical_alignment="bottom")
+    consulta = buscar.text_input(
+        "Buscar", placeholder="ID, modelo, cliente o persona", key="buscar_ui_ped"
+    )
+    cliente_ui = st.session_state.get("ped_ui_cliente")
+    if cliente_ui:
+        if st.button(f"{cliente_ui} · Ver todos los pedidos ×", type="tertiary"):
+            st.session_state.pop("ped_ui_cliente", None)
+            st.session_state.pop("pedido_ui", None)
+            st.rerun()
     if nuevo.button(
         "➕ Guardar pedido o modelo",
         type="primary",
         disabled=bool(st.session_state.get("borrador_pedido")),
     ):
         st.session_state["borrador_pedido"] = str(uuid4())
-    grupo = tipo.selectbox("Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"])
-    filtro = estado_filtro.radio(
-        "Mostrar", ["Todos", "Por imprimir", "Por entregar", "Por cobrar"], horizontal=True
-    )
+    with st.expander("Filtros", icon=":material/filter_alt:"):
+        tipo, estado_filtro = st.columns([1, 2])
+        grupo = tipo.selectbox(
+            "Tipo de registro", ["Todos", "Ventas", "Para mí / el equipo"], key="ped_ui_tipo"
+        )
+        filtro = estado_filtro.radio(
+            "Mostrar",
+            ["Todos", "Por imprimir", "Por entregar", "Por cobrar"],
+            horizontal=True,
+            key="ped_ui_estado",
+        )
     lista_pedidos = pedidos_guardados(detalle=True)
     if st.session_state.get("borrador_pedido"):
         with st.container(border=True):
@@ -450,6 +468,22 @@ def mostrar_pedidos():
         return str(pedido.get("cliente") or pedido["destino"]).strip() or "Sin nombre"
 
     for pedido in sorted(lista_pedidos, key=orden_pedido):
+        if cliente_ui and clave_cliente(nombre_cliente(pedido)) != clave_cliente(cliente_ui):
+            continue
+        if (
+            st.session_state.get("pedido_ui") is not None
+            and pedido["id"] != st.session_state["pedido_ui"]
+        ):
+            continue
+        prods = pedido["productos_pedido"]
+        if not coincide_ui(
+            consulta,
+            [pedido["id"]] + [i["id"] for p in prods for i in p["impresiones"]],
+            [nombre_cliente(pedido), pedido["destino"]]
+            + [p["nombre"] for p in prods]
+            + [i.get("modelo") for p in prods for i in p["impresiones"]],
+        ):
+            continue
         personal = pedido["destino"] != "Venta"
         if (personal and (grupo == "Ventas" or filtro in ("Por entregar", "Por cobrar"))) or (
             not personal and grupo == "Para mí / el equipo"
@@ -485,12 +519,20 @@ def mostrar_pedidos():
             lapiz, persona = st.columns([1.4, 14], vertical_alignment="center")
             lapiz.button(
                 "Listo" if editando else "✏️",
+                type="tertiary",
                 key=f"editar_persona_{n}",
                 help="Salir de edición" if editando else "Editar productos y links",
                 on_click=alternar_edicion_pedido,
                 args=(grupo_cliente,),
             )
-            persona.subheader(nombre)
+            persona.button(
+                nombre,
+                type="tertiary",
+                key=f"cliente_ped_{n}",
+                on_click=ver_cliente_ui,
+                args=(nombre,),
+                help="Ver todos sus pedidos",
+            )
             persona_anterior = grupo_cliente
         with st.container(border=True):
             titulo = "Guardado" if personal else "Pedido"
@@ -672,7 +714,9 @@ def mostrar_pedidos():
                                 args=(clave_imp, imp, True),
                             )
                             if boton.button(
-                                "Desmarcar pago" if pagada else "Marcar pagada",
+                                ":green[**✓**]" if pagada else ":orange[**○**]",
+                                type="tertiary",
+                                help="Desmarcar pago" if pagada else "Marcar pagada",
                                 key=f"cobro_imp_{iid}_{pagada}",
                                 disabled=not precio and not pagada,
                             ):

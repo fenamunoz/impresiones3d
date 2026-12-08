@@ -2,6 +2,7 @@ from datetime import date
 from html import escape
 
 import streamlit as st
+
 from constantes import FONDO, PERSONAS
 from controles import filas_editables
 from cuentas import filtrar_cobros_historial, filtrar_historial
@@ -12,8 +13,10 @@ from editores import (
 )
 from excel import excel_de_sesion
 from impresiones import cambiar_pago_venta
+from interfaz import coincide_ui, ver_persona_ui
+from pedidos import pedidos_guardados
 from registros import cargar_gastos, cargar_impresiones, cargar_pagos
-from utilidades import formatear_clp, formatear_duracion
+from utilidades import formatear_clp, formatear_duracion, gramos_ui
 
 
 def mostrar_historial():
@@ -40,7 +43,7 @@ def mostrar_historial():
     historial_activo = st.segmented_control(
         "Tipo de historial",
         HISTORIALES,
-        default=HISTORIALES[0],
+        default=None if "historial_activo" in st.session_state else HISTORIALES[0],
         key="historial_activo",
         label_visibility="collapsed",
     )
@@ -54,8 +57,9 @@ def mostrar_historial():
         destacada = None
     if destacada is not None:
         st.write(f"**Impresión #{destacada} · Desde Resumen**")
-        st.button("Ver todo el historial", on_click=st.session_state.pop,
-                  args=("impresion_destacada", None))
+        st.button(
+            "Ver todo el historial", on_click=st.session_state.pop, args=("impresion_destacada", None)
+        )
         visibles = impresiones.loc[impresiones["id"].eq(destacada)].copy()
         visibles = filtrar_cobros_historial(visibles, "Todos", "Por fecha")
         if visibles.empty:
@@ -64,30 +68,64 @@ def mostrar_historial():
     else:
         tablas = dict(zip(HISTORIALES, (impresiones, pagos, gastos)))
         extras = {"🖨️ Impresiones": ["Todos", "Venta"], "💳 Pagos": [FONDO], "💸 Gastos": ["Caja común"]}
-        filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
-        persona_filtro = filtro_persona.selectbox(
-            "Persona",
-            [None, *PERSONAS, *extras[historial_activo]],
-            format_func=lambda valor: valor or "Sin filtro",
-            key=f"persona_filtro_{historial_activo}",
+        consulta = st.text_input(
+            "Buscar", placeholder="ID, modelo, cliente o persona", key="buscar_ui_hist"
         )
-        desde = filtro_desde.date_input("Desde", value=None, format="DD/MM/YYYY", key="historial_desde")
-        hasta = filtro_hasta.date_input("Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta")
-        if desde and hasta and desde > hasta:
-            st.info("Elige una fecha final igual o posterior a la inicial.")
-            st.stop()
-        visibles = filtrar_historial(
-            tablas[historial_activo], historial_activo, persona_filtro, desde, hasta
-        )
-        if historial_activo == "🖨️ Impresiones":
-            cobro, orden = st.columns(2)
-            estado_cobro = cobro.selectbox(
-                "Estado de pago", ["Todos", "Pendiente de pago", "Pagado"], key="historial_estado_cobro"
+        with st.expander("Filtros", icon=":material/filter_alt:"):
+            filtro_persona, filtro_desde, filtro_hasta = st.columns(3)
+            persona_filtro = filtro_persona.selectbox(
+                "Persona",
+                [None, *PERSONAS, *extras[historial_activo]],
+                format_func=lambda valor: valor or "Sin filtro",
+                key=f"persona_filtro_{historial_activo}",
             )
-            orden_imp = orden.selectbox(
-                "Ordenar por", ["Por fecha", "ID ascendente", "ID descendente"], key="historial_orden_imp"
+            desde = filtro_desde.date_input(
+                "Desde", value=None, format="DD/MM/YYYY", key="historial_desde"
             )
-            visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
+            hasta = filtro_hasta.date_input(
+                "Hasta", value=None, format="DD/MM/YYYY", key="historial_hasta"
+            )
+            if desde and hasta and desde > hasta:
+                st.info("Elige una fecha final igual o posterior a la inicial.")
+                st.stop()
+            visibles = filtrar_historial(
+                tablas[historial_activo], historial_activo, persona_filtro, desde, hasta
+            )
+            if historial_activo == "🖨️ Impresiones":
+                cobro, orden = st.columns(2)
+                estado_cobro = cobro.selectbox(
+                    "Estado de pago",
+                    ["Todos", "Pendiente de pago", "Pagado"],
+                    key="historial_estado_cobro",
+                )
+                orden_imp = orden.selectbox(
+                    "Ordenar por",
+                    ["Por fecha", "ID ascendente", "ID descendente"],
+                    key="historial_orden_imp",
+                )
+                visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
+        if consulta.strip() and not visibles.empty:
+            clientes = {}
+            if historial_activo == HISTORIALES[0]:
+                clientes = {
+                    p["id"]: ped["cliente"]
+                    for ped in pedidos_guardados(detalle=True)
+                    for p in ped["productos_pedido"]
+                }
+            visibles = visibles.loc[
+                visibles.apply(
+                    lambda r: coincide_ui(
+                        consulta,
+                        [r["id"]],
+                        [
+                            str(r.get(k, ""))
+                            for k in ("modelo", "persona", "destinatario", "pagado_por", "concepto")
+                        ]
+                        + [clientes.get(r.get("producto_pedido_id"), "")],
+                    ),
+                    axis=1,
+                )
+            ]
         if visibles.empty and not tablas[historial_activo].empty:
             st.info("No hay registros que coincidan con estos filtros.")
             st.stop()
@@ -125,6 +163,7 @@ def mostrar_historial():
 
             tabla_impresiones["ganancia"] = tabla_impresiones["ganancia"].apply(formatear_clp)
 
+            tabla_impresiones["gramos"] = tabla_impresiones["gramos"].map(gramos_ui)
             tabla_impresiones["pago"] = visibles["estado_pago"]
             vinculadas = visibles["producto_pedido_id"].notna()
             tabla_impresiones.columns = [
@@ -150,6 +189,7 @@ def mostrar_historial():
                     celdas = st.columns(anchos, gap="small", vertical_alignment="center")
                     if celdas[0].button(
                         "✏️",
+                        type="tertiary",
                         key=f"abrir_impresion_{int(fila['ID'])}",
                         help=f"Editar impresión #{fila['ID']} · {fila['Modelo']}",
                     ):
@@ -157,12 +197,20 @@ def mostrar_historial():
                         editar_impresion_desde_fila(visibles.loc[indice])
                     enlace = str(visibles.loc[indice].get("link", "")).strip()
                     for pos, (celda, valor) in enumerate(zip(celdas[1:-1], fila.iloc[:-1]), 1):
-                        if pos == 1 and enlace.lower().startswith(("https://", "http://")):
+                        if pos == 3 and valor in PERSONAS + ["Todos", "Venta"]:
+                            celda.button(
+                                str(valor),
+                                type="tertiary",
+                                key=f"persona_hist_{fila['ID']}",
+                                on_click=ver_persona_ui,
+                                args=(valor,),
+                            )
+                        elif pos == 1 and enlace.lower().startswith(("https://", "http://")):
                             celda.markdown(
                                 f'<a href="{escape(enlace, quote=True)}" target="_blank" '
                                 'rel="noopener noreferrer" title="Abrir modelo en otra pestaña" '
                                 'style="color:#65b5ff !important; text-decoration:underline">'
-                                f'{int(valor)}</a>',
+                                f"{int(valor)}</a>",
                                 unsafe_allow_html=True,
                             )
                         else:
@@ -177,7 +225,8 @@ def mostrar_historial():
                     precio = visibles.at[indice, "precio_venta"]
                     pagado = fila["Pago"] == "Validado"
                     if pago.button(
-                        "✓ Pagado · Desmarcar" if pagado else "Validar pago",
+                        ":green[**✓**]" if pagado else ":orange[**○**]",
+                        type="tertiary",
                         key=f"pago_venta_{id_venta}_{precio}_{pagado}",
                         disabled=bool(vinculadas.loc[indice]) and not precio and not pagado,
                         help=f"{'Desmarcar' if pagado else 'Confirmar'} el cobro de {fila['Precio venta']} por {fila['Modelo']}",

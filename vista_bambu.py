@@ -1,6 +1,7 @@
 from html import escape
 
 import streamlit as st
+
 from bambu import (
     confirmar_placa,
     cruzar_bambu,
@@ -20,7 +21,7 @@ from bambu import (
 from conexion import db_pedidos, leer_supabase
 from constantes import PAGINA_BAMBU
 from pedidos import pedidos_guardados
-from utilidades import formatear_duracion, numero_seguro
+from utilidades import formatear_duracion, gramos_ui, numero_seguro
 
 
 def sugerir_pedidos(tareas, asociados, opciones):
@@ -122,15 +123,16 @@ def mostrar_bambu():
         st.error(error)
     if aviso := st.session_state.pop("aviso_bambu", None):
         st.success(aviso)
-    inicio, fin, situacion, buscar = st.columns([1, 1, 1.3, 1.7])
-    desde = inicio.date_input("Desde", value=None, format="DD/MM/YYYY", key="bam_desde")
-    hasta = fin.date_input("Hasta", value=None, format="DD/MM/YYYY", key="bam_hasta")
-    estado_filtro = situacion.selectbox(
-        "Estado",
-        ["Todos", "Finalizada", "En curso", "Cancelada o fallida", "Revisar estado"],
-        key="bam_estado",
-    )
-    modelo = buscar.text_input("Modelo", placeholder="Buscar por nombre", key="bam_modelo")
+    with st.expander("Filtros", icon=":material/filter_alt:"):
+        inicio, fin, situacion, buscar = st.columns([1, 1, 1.3, 1.7])
+        desde = inicio.date_input("Desde", value=None, format="DD/MM/YYYY", key="bam_desde")
+        hasta = fin.date_input("Hasta", value=None, format="DD/MM/YYYY", key="bam_hasta")
+        estado_filtro = situacion.selectbox(
+            "Estado",
+            ["Todos", "Finalizada", "En curso", "Cancelada o fallida", "Revisar estado"],
+            key="bam_estado",
+        )
+        modelo = buscar.text_input("Modelo", placeholder="Buscar por nombre", key="bam_modelo")
     if desde and hasta and desde > hasta:
         st.warning("La fecha inicial debe ser anterior o igual a la final.")
         return
@@ -255,7 +257,7 @@ def mostrar_bambu():
             if str(t.get("status")) == "3":
                 estado = f"🔴 :red[**{estado}**]"
             info.markdown(
-                f"{estado} · {fecha or '—'} · {t.get('weight')} g · "
+                f"{estado} · {fecha or '—'} · {gramos_ui(t.get('weight'))} g · "
                 f"{formatear_duracion(numero_seguro(t.get('costTime')) / 3600)}"
             )
             actual = vinculos.get(k)
