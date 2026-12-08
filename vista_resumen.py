@@ -1,4 +1,6 @@
-from datetime import date, timedelta
+from calendar import monthrange
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
@@ -27,7 +29,7 @@ from utilidades import formatear_clp
 
 
 def mostrar_resumen():
-    st.subheader("📊 Resumen general")
+    st.subheader("📊 Resumen general · Dashboard V6")
     st.caption("Caja, ventas, producción y cuentas de socios en un solo lugar.")
     _estilos_dashboard()
 
@@ -124,6 +126,9 @@ def mostrar_resumen():
                         [{"Concepto": k, "Monto": formatear_clp(v)} for k, v in conceptos.items()]
                     ),
                 )
+        if clave == "favor":
+            with col:
+                _cuotas_impresora_ui()
     st.divider()
 
     # -----------------------------------------------------
@@ -490,7 +495,7 @@ def mostrar_resumen():
 
     etiquetas = (
         alt.Chart(base)
-        .mark_text(dy=-10, color="white", fontSize=14, fontWeight="bold")
+        .mark_text(dy=-10, fill="#ffffff", fontSize=14, fontWeight="bold")
         .encode(x=alt.X("Persona:N", sort=PERSONAS), y=alt.Y("AlturaTexto:Q"), text="Texto:N")
     )
 
@@ -501,6 +506,60 @@ def mostrar_resumen():
         st.caption(":blue[●] Cargos del período  ·  :green[●] Pagos y adelantos  ·  Etiquetas: diferencia del período")
         st.altair_chart(grafico, width="stretch", theme=None)
 
+
+
+def _calendario_cuotas(hoy):
+    """Seis vencimientos mensuales desde octubre de 2026; no confirma pagos."""
+    fechas = []
+    for i in range(6):
+        mes_indice = 2026 * 12 + 9 + i
+        anio, mes_cero = divmod(mes_indice, 12)
+        mes = mes_cero + 1
+        fechas.append(date(anio, mes, monthrange(anio, mes)[1]))
+    futuras = [fecha for fecha in fechas if fecha >= hoy]
+    return fechas, futuras
+
+
+def _cuotas_impresora_ui():
+    """Indicador informativo: no crea cargos ni registra pagos."""
+    hoy = datetime.now(ZoneInfo("America/Santiago")).date()
+    fechas, futuras = _calendario_cuotas(hoy)
+    cuota_socio = 51666
+    transcurridas = len(fechas) - len(futuras)
+    meses = ("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
+    segmentos = "".join(
+        '<div style="flex:1;min-width:0;text-align:center">'
+        f'<div style="height:8px;border-radius:4px;background:{"#60a5fa" if fecha < hoy else "#414141"}"></div>'
+        f'<div style="font-size:10px;margin-top:4px;">{meses[fecha.month - 1]}</div></div>'
+        for fecha in fechas
+    )
+    with st.container(border=True, gap="xxsmall"):
+        st.markdown("**🖨️ Cuotas de la impresora**")
+        st.markdown(f"### {transcurridas} de {len(fechas)} cuotas")
+        st.html(f'<div style="display:flex;gap:4px">{segmentos}</div>')
+        st.caption("Vencimientos transcurridos según calendario")
+        st.divider()
+        st.caption("Cuota mensual por socio")
+        st.markdown(f"**{formatear_clp(cuota_socio)}**")
+        st.caption(f"Cuotas por vencer: **{len(futuras)}**")
+        st.caption(f"Monto futuro por socio: **{formatear_clp(cuota_socio * len(futuras))}**")
+        st.divider()
+        if futuras:
+            proxima = futuras[0]
+            dias = (proxima - hoy).days
+            st.caption(f"Próxima cuota · N° {transcurridas + 1}")
+            st.markdown(f"### {proxima:%d/%m/%Y}")
+            aviso = "Vence hoy" if dias == 0 else "Falta 1 día" if dias == 1 else f"Faltan {dias} días"
+            st.markdown(f":orange[{aviso}]")
+        else:
+            st.markdown("**Calendario finalizado**")
+        st.caption(f"Última cuota: {fechas[-1]:%d/%m/%Y}")
+        st.caption("Solo calendario. Registra tus pagos manualmente en Registrar pago.")
+        with st.popover("Ver calendario"):
+            for i, fecha in enumerate(fechas, 1):
+                estado = "Fecha transcurrida" if fecha < hoy else "Vence hoy" if fecha == hoy else "Por vencer"
+                st.write(f"Cuota {i} · {fecha:%d/%m/%Y} · {estado}")
+            st.caption("El calendario no acredita pagos ni modifica los saldos.")
 
 
 def _estilos_dashboard():
@@ -555,6 +614,7 @@ def _grafico_blanco(grafico):
                             tickColor="#6b7280")
             .configure_legend(labelColor="white", titleColor="white", labelFontSize=13)
             .configure_title(color="white")
+            .configure_text(color="#ffffff")
             .configure(background="transparent"))
 
 
@@ -566,25 +626,31 @@ def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
         st.caption("Según el estado de pago actual de las ventas del período.")
         total = float(cobros["Monto"].sum())
         pagado = float(cobros.loc[cobros["Estado"] == "Pagado", "Monto"].iloc[0])
-        cobros["Leyenda"] = cobros["Estado"] + " · " + cobros["Monto CLP"]
-        colores = alt.Color("Leyenda:N", scale=alt.Scale(
-            domain=cobros["Leyenda"].tolist(), range=["#22c55e", "#fb923c"]),
-            legend=alt.Legend(title=None, orient="bottom", labelLimit=240, symbolType="circle"))
+        pendiente = float(cobros.loc[cobros["Estado"] == "Pendiente", "Monto"].iloc[0])
+        colores = alt.Color("Estado:N", scale=alt.Scale(
+            domain=["Pagado", "Pendiente"], range=["#22c55e", "#fb923c"]), legend=None)
         tooltip = ["Estado:N", alt.Tooltip("Monto CLP:N", title="Monto")]
-        if total > 0 and cobros["Monto"].ge(0).all():
-            anillo = alt.Chart(cobros).mark_arc(innerRadius=66, outerRadius=100).encode(
-                theta=alt.Theta("Monto:Q", stack=True), color=colores, tooltip=tooltip)
-            centro = pd.DataFrame({"Porcentaje": [f"{pagado / total:.0%}"], "Etiqueta": ["cobrado"]})
-            cifra = alt.Chart(centro).mark_text(color="white", fontSize=30, fontWeight="bold", dy=-9).encode(text="Porcentaje:N")
-            texto = alt.Chart(centro).mark_text(color="white", fontSize=14, dy=17).encode(text="Etiqueta:N")
-            st.altair_chart(_grafico_blanco((anillo + cifra + texto).properties(height=260)), width="stretch", theme=None)
-        elif cobros["Monto"].ne(0).any():
-            barras = alt.Chart(cobros).mark_bar(cornerRadiusEnd=4).encode(
-                y=alt.Y("Estado:N", title=None, sort=["Pagado", "Pendiente"]),
-                x=alt.X("Monto:Q", title="Monto ($)"), color=colores, tooltip=tooltip)
-            st.altair_chart(_grafico_blanco(barras.properties(height=260)), width="stretch", theme=None)
-        else:
-            st.info("Sin montos de ventas para el período.")
+        grafico_col, montos_col = st.columns([1.15, 1], vertical_alignment="center", gap="small")
+        with grafico_col:
+            if total > 0 and cobros["Monto"].ge(0).all():
+                anillo = alt.Chart(cobros).mark_arc(innerRadius=54, outerRadius=83).encode(
+                    theta=alt.Theta("Monto:Q", stack=True), color=colores, tooltip=tooltip)
+                centro = pd.DataFrame({"Porcentaje": [f"{pagado / total:.0%}"], "Etiqueta": ["cobrado"]})
+                cifra = alt.Chart(centro).mark_text(fill="#ffffff", fontSize=30, fontWeight="bold", dy=-9).encode(text="Porcentaje:N")
+                texto = alt.Chart(centro).mark_text(fill="#ffffff", fontSize=14, dy=17).encode(text="Etiqueta:N")
+                st.altair_chart(_grafico_blanco((anillo + cifra + texto).properties(height=220)), width="stretch", theme=None)
+            elif cobros["Monto"].ne(0).any():
+                barras = alt.Chart(cobros).mark_bar(cornerRadiusEnd=4).encode(
+                    y=alt.Y("Estado:N", title=None, sort=["Pagado", "Pendiente"]),
+                    x=alt.X("Monto:Q", title="Monto ($)"), color=colores, tooltip=tooltip)
+                st.altair_chart(_grafico_blanco(barras.properties(height=220)), width="stretch", theme=None)
+            else:
+                st.info("Sin montos de ventas para el período.")
+        with montos_col:
+            st.markdown(":green[●] **Pagado**")
+            st.markdown(f"### {formatear_clp(pagado)}")
+            st.markdown(":orange[●] **Pendiente**")
+            st.markdown(f"### {formatear_clp(pendiente)}")
         st.caption("Total de ventas registradas: " + formatear_clp(total))
 
     with col_costos, st.container(border=True):
