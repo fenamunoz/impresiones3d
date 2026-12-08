@@ -157,12 +157,12 @@ def mostrar_historial():
                         editar_impresion_desde_fila(visibles.loc[indice])
                     enlace = str(visibles.loc[indice].get("link", "")).strip()
                     for pos, (celda, valor) in enumerate(zip(celdas[1:-1], fila.iloc[:-1]), 1):
-                        if pos == 4 and enlace.lower().startswith(("https://", "http://")):
+                        if pos == 1 and enlace.lower().startswith(("https://", "http://")):
                             celda.markdown(
-                                f'<div style="overflow-wrap:anywhere">{escape(str(valor))}'
-                                f'<br><a href="{escape(enlace, quote=True)}" target="_blank" '
-                                'rel="noopener noreferrer" style="color:#65b5ff !important;'
-                                'font-size:12px; text-decoration:underline">Ver modelo ↗</a></div>',
+                                f'<a href="{escape(enlace, quote=True)}" target="_blank" '
+                                'rel="noopener noreferrer" title="Abrir modelo en otra pestaña" '
+                                'style="color:#65b5ff !important; text-decoration:underline">'
+                                f'{int(valor)}</a>',
                                 unsafe_allow_html=True,
                             )
                         else:
