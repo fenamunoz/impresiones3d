@@ -2761,6 +2761,23 @@ def mostrar_registro_placa(columna, registro, cantidades, saldos):
                     + resumen_placas(registro["id"], cantidades, saldos))
 
 
+def portada_bambu(t):
+    from urllib.parse import urlsplit
+    for campo in ("cover", "coverUrl", "thumbnail", "thumbnailUrl", "designCover"):
+        valor = t.get(campo)
+        if isinstance(valor, dict):
+            valor = valor.get("url")
+        if not isinstance(valor, str):
+            continue
+        try:
+            url = urlsplit(valor.strip())
+            if url.scheme == "https" and url.hostname and not url.username and not url.password:
+                return valor.strip()
+        except ValueError:
+            continue
+    return ""
+
+
 def pagina_nube(cursor):
     from urllib.parse import urlencode
     parametros = {"limit":100}
@@ -2785,6 +2802,7 @@ def pagina_nube(cursor):
         datos["amsDetailMapping"] = [
             {k:m[k] for k in ("filamentType","material","filamentColor","targetColor","weight") if k in m}
             for m in t.get("amsDetailMapping") or [] if isinstance(m,dict)]
+        datos["_portada"] = portada_bambu(t)
         trabajos[str(t["id"])] = datos
     return list(trabajos.values()), respuesta.get("total"), respuesta.get("nextAfter")
 
@@ -2793,6 +2811,7 @@ def pagina_nube(cursor):
 def sincronizar_bambu():
     from datetime import datetime, timezone
     db = db_pedidos()
+    portadas = {}
     vistos = set()
     cursor = None
     total = None
@@ -2802,15 +2821,19 @@ def sincronizar_bambu():
         if total is None and isinstance(cantidad,int):
             total = cantidad
         if not filas:
-            return len(vistos), total is None or len(vistos)>=total
+            return len(vistos), total is None or len(vistos)>=total, portadas
         ids = {str(t["id"]) for t in filas}
         if not ids - vistos:
-            return len(vistos), False
+            return len(vistos), False, portadas
+        for t in filas:
+            foto = t.pop("_portada", "")
+            if foto:
+                portadas[str(t["id"])] = foto
         lote = [dict(tarea=str(t["id"]),datos=t,consultado=instante) for t in filas]
         db.rpc("archivar_bambu",{"lote":lote}).execute()
         vistos.update(ids)
         if total is not None and len(vistos)>=total:
-            return len(vistos), True
+            return len(vistos), True, portadas
         cursor = str(siguiente or filas[-1]["id"])
 
 
@@ -2892,12 +2915,13 @@ def salir_bambu():
 def mostrar_bambu():
     st.subheader(PAGINA_BAMBU)
     db = db_pedidos()
+    portadas = {}
     if st.button("Actualizar historial"):
         sincronizar_bambu.clear()
     if st.secrets.get("BAMBU_TOKEN"):
         try:
             with st.spinner("Sincronizando trabajos de Bambu…"):
-                cantidad, completo = sincronizar_bambu()
+                cantidad, completo, portadas = sincronizar_bambu()
             if not completo:
                 st.warning(f"Bambu devolvió {cantidad} trabajos distintos y detuvo la paginación. Puede faltar historial anterior.")
         except Exception as exc:
@@ -3035,8 +3059,19 @@ def mostrar_bambu():
         fecha = fecha_bambu(t.get("startTime"))
         estado = estado_bambu(t)
         with st.container(border=True):
-            check, info, destino, aceptar, nueva, cambiar, boton = st.columns(
-                [0.35, 3.4, 3.6, 1.25, 1, 1.1, 0.65], vertical_alignment="center")
+            foto = portadas.get(k)
+            anchos = [0.35, 3.4, 3.6, 1.25, 1, 1.1, 0.65]
+            if foto:
+                anchos[:2] = [0.38, 0.25, 3.12]
+            columnas = list(st.columns(anchos, vertical_alignment="center"))
+            if foto:
+                from html import escape as escapar_url
+                columnas.pop(0).markdown(
+                    f'<img src="{escapar_url(foto, quote=True)}" alt="" loading="lazy" '
+                    'referrerpolicy="no-referrer" style="width:100%;max-width:44px;'
+                    'aspect-ratio:1;object-fit:contain;border-radius:8px;display:block">',
+                    unsafe_allow_html=True)
+            check, info, destino, aceptar, nueva, cambiar, boton = columnas
             check.checkbox(f"Seleccionar {k}", key=prefijo+k, label_visibility="collapsed")
             boton.button("↩️" if restaurar else "🗑️", key="descartar_"+k, help=accion_lote,
                          on_click=confirmar_fila, args=(k,))
