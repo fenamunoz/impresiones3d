@@ -1936,6 +1936,31 @@ def crear_excel_historial(impresiones_df, pagos_df, gastos_df):
 # CALLBACKS
 # =========================================================
 
+@st.dialog("🔧 Ajustar stock")
+def editar_stock_directo(lotes, material, color, clave):
+    st.subheader(f"{material} · {color}")
+    saldos = {int(r["id"]): numero_seguro(r["gramos_disponibles"]) for _, r in lotes.iterrows()}
+    lote = next(iter(saldos))
+    if len(saldos) > 1:
+        st.caption(f"Total disponible entre los {len(saldos)} lotes · {sum(saldos.values()):.2f} g")
+        lote = st.selectbox("Lote que quieres ajustar", list(saldos),
+                            format_func=lambda n: f"Lote #{n} · {saldos[n]:.2f} g",
+                            key=f"lote_directo_{clave}")
+    with st.form(f"stock_directo_{clave}_{lote}"):
+        gramos = st.number_input("Stock real del lote (g)", min_value=0.0,
+                                 value=float(saldos[lote]), step=1.0, format="%.2f")
+        motivo = st.text_input("Motivo", placeholder="Ej. pesamos el rollo / merma")
+        a, b = st.columns(2)
+        guardar = a.form_submit_button("Guardar", type="primary")
+        cancelar = b.form_submit_button("Cancelar")
+    if cancelar:
+        st.rerun()
+    elif guardar:
+        ajustar_stock_inventario(lote, gramos, motivo)
+        st.session_state["mensaje"] = f"Stock actualizado · {material} {color} · lote #{lote} ✅"
+        st.rerun()
+
+
 @st.dialog("✏️ Editar impresión", width="large")
 def editar_impresion_desde_fila(registro):
     vinculada = pd.notna(registro.get("producto_pedido_id"))
@@ -3785,44 +3810,10 @@ if pagina_activa == "🧵 Inventario":
                     continue
                 aviso = "⚠️ " if cantidad <= STOCK_BAJO_G else ""
                 texto = f"{aviso}{cantidad:,.0f} g".replace(",", ".")
-                if columna.button(texto, key=f"stock_{material}_{color}", help=f"Ver lotes de {material} {color}"):
-                    st.session_state["filtro_lotes"] = (material, color)
-
-        filtro = st.session_state.get("filtro_lotes")
-        lotes = inventario
-        if filtro and filtro in stock:
-            material, color = filtro
-            lotes = inventario[(inventario["material"] == material) & (inventario["color"] == color)]
-            st.caption(f"{material} · {color} · {len(lotes)} lote(s)")
-            if st.button("Ver todos los lotes"):
-                st.session_state.pop("filtro_lotes", None)
-                st.rerun()
-        with st.expander("🔧 Ajustar stock de un lote", expanded=bool(filtro)):
-            opciones_lotes = {}
-            for _, lote in lotes.iterrows():
-                etiqueta = (
-                    f"Lote #{int(lote['id'])} | {lote['material']} {lote['color']} | "
-                    f"{numero_seguro(lote['gramos_disponibles']):.0f} g disponibles"
-                )
-                opciones_lotes[etiqueta] = int(lote["id"])
-
-            etiqueta_lote = st.selectbox("Lote", list(opciones_lotes.keys()))
-            lote_id = opciones_lotes[etiqueta_lote]
-            lote_sel = inventario[inventario["id"] == lote_id].iloc[0]
-            nuevo_stock = st.number_input(
-                "Stock real disponible (g)",
-                min_value=0.0,
-                value=numero_seguro(lote_sel["gramos_disponibles"]),
-                step=1.0,
-                key=f"ajuste_stock_{lote_id}"
-            )
-            motivo_ajuste = st.text_input(
-                "Motivo", placeholder="Ej: pesamos el rollo / merma / corrección"
-            )
-            if st.button("Guardar ajuste de stock"):
-                ajustar_stock_inventario(lote_id, nuevo_stock, motivo_ajuste)
-                st.session_state["mensaje"] = "Stock ajustado ✅"
-                st.rerun()
+                if columna.button(texto, key=f"stock_{material}_{color}", help=f"Editar stock de {material} {color}"):
+                    from uuid import uuid4
+                    lotes = inventario[(inventario["material"] == material) & (inventario["color"] == color)]
+                    editar_stock_directo(lotes, material, color, uuid4().hex)
 
     st.divider()
     st.write("### 🧾 Movimientos recientes")
