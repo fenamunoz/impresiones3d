@@ -29,7 +29,7 @@ from utilidades import formatear_clp
 
 
 def mostrar_resumen():
-    st.subheader("📊 Resumen general")
+    st.subheader("📊 Resumen general", anchor=False)
     st.caption("Caja, ventas, producción y cuentas de socios en un solo lugar.")
     _estilos_dashboard()
 
@@ -83,7 +83,7 @@ def mostrar_resumen():
 
     gastos_totales = gastos["monto"].sum() if not gastos.empty else 0
 
-    st.write("### 💼 Caja común")
+    st.subheader("💼 Caja común", anchor=False)
     st.caption("Saldos acumulados · no afectados por el filtro de período")
 
     columnas = st.columns(5)
@@ -207,7 +207,7 @@ def mostrar_resumen():
     if fecha_inicio and fecha_fin and not ventas_periodo.empty:
         ventas_periodo = ventas_periodo[ventas_periodo["fecha"].dt.date.between(fecha_inicio, fecha_fin)]
 
-    st.write("### 📈 Actividad del período")
+    st.subheader("📈 Actividad del período", anchor=False)
     ayuda_ui(
         "Las ventas se agrupan por fecha de impresión o pedido y estado de pago actual. Los anticipos abiertos se incluyen en caja."
     )
@@ -403,7 +403,7 @@ def mostrar_resumen():
     # TARJETAS PERSONAS
     # -----------------------------------------------------
 
-    st.write("### 👥 Cuenta de cada uno")
+    st.subheader("👥 Cuenta de cada uno", anchor=False)
     columnas = st.columns(len(PERSONAS))
 
     for i, persona in enumerate(PERSONAS):
@@ -539,7 +539,7 @@ def _cuotas_impresora_ui():
     )
     with st.popover("Ver detalle cuotas de la impresora"):
         st.markdown("**🖨️ Cuotas de la impresora**")
-        st.markdown(f"### {transcurridas} de {len(fechas)} cuotas")
+        st.subheader(f"{transcurridas} de {len(fechas)} cuotas", anchor=False)
         st.html(f'<div style="display:flex;gap:4px">{segmentos}</div>')
         st.caption("Vencimientos transcurridos según calendario")
         st.divider()
@@ -552,7 +552,7 @@ def _cuotas_impresora_ui():
             proxima = futuras[0]
             dias = (proxima - hoy).days
             st.caption(f"Próxima cuota · N° {transcurridas + 1}")
-            st.markdown(f"### {proxima:%d/%m/%Y}")
+            st.subheader(f"{proxima:%d/%m/%Y}", anchor=False)
             aviso = "Vence hoy" if dias == 0 else "Falta 1 día" if dias == 1 else f"Faltan {dias} días"
             st.markdown(f":orange[{aviso}]")
         else:
@@ -673,9 +673,9 @@ def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
                 st.info("Sin montos de ventas para el período.")
         with montos_col:
             st.markdown(":green[●] **Pagado**")
-            st.markdown(f"### {formatear_clp(pagado)}")
+            st.subheader(f"{formatear_clp(pagado)}", anchor=False)
             st.markdown(":orange[●] **Pendiente**")
-            st.markdown(f"### {formatear_clp(pendiente)}")
+            st.subheader(f"{formatear_clp(pendiente)}", anchor=False)
         st.caption("Total de ventas registradas: " + formatear_clp(total))
 
     with col_costos, st.container(border=True):
@@ -752,7 +752,7 @@ def seleccionar_ventas_ui(estado):
 
 @st.dialog("Cuenta personal", width="large")
 def cuenta_ui(persona, impresiones, gastos, pagos, saldo):
-    st.subheader(f"{persona} · Saldo acumulado {formatear_clp(saldo)}")
+    st.subheader(f"{persona} · Saldo acumulado {formatear_clp(saldo)}", anchor=False)
     ayuda_ui(
         "Los pagos se aplican al saldo general. Cada impresión para Todos se divide entre los socios."
     )

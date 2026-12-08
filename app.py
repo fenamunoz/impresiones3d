@@ -46,6 +46,12 @@ def mostrar_version_app():
 
 aplicar_estilos()
 st.html("""<style>
+/* Ocultar solo los enlaces de anclaje automaticos de encabezados. */
+[data-testid="stHeaderActionElements"] a,
+[data-testid="stHeadingWithActionElements"] a[href^="#"] {
+    display: none !important;
+}
+
 /* Tipografia uniforme: conserva Source Sans, la fuente nativa de Streamlit.
    No se modifican las fuentes de los iconos ni el tamano de los titulos. */
 :root { --app-text-font: "Source Sans", "Source Sans Pro", sans-serif; }
@@ -135,7 +141,7 @@ if "mensaje" in st.session_state:
 # ENCABEZADO
 # =========================================================
 
-st.title("🖨️ Impresiones 3D")
+st.title("🖨️ Impresiones 3D", anchor=False)
 st.caption("Control de impresiones, costos, caja y pagos")
 PAGINAS = [
     PAGINA_BAMBU,
