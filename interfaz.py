@@ -108,7 +108,8 @@ def ayuda_ui(texto):
 
 
 def transferencia_ui():
-    with st.sidebar.expander("Datos para transferir", icon=":material/account_balance:"):
+    with st.sidebar.container(border=True):
+        st.markdown(":material/account_balance: **Datos para transferir**")
         datos = st.secrets.get("transferencias", {})
         if not datos.get("cuenta"):
             st.caption("Falta configurar la cuenta de ventas en Secrets.")

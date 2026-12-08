@@ -1,4 +1,7 @@
-from datetime import date
+from datetime import date, datetime
+from pathlib import Path
+from subprocess import check_output, SubprocessError, DEVNULL
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -18,7 +21,27 @@ from vista_pago import mostrar_pago
 from vista_pedidos import mostrar_pedidos
 from vista_resumen import mostrar_resumen
 
-st.set_page_config(page_title="Impresiones 3D", page_icon="🖨️", layout="wide")
+st.set_page_config(page_title="Impresiones 3D", page_icon="🖨️", layout="wide", initial_sidebar_state="expanded")
+
+
+def mostrar_version_app():
+    """Muestra el commit del repositorio local que utiliza Streamlit."""
+    st.sidebar.divider()
+    st.sidebar.caption("↻ Última actualización del código")
+    try:
+        salida = check_output(
+            ["git", "log", "-1", "--format=%cI|%h", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=DEVNULL,
+            timeout=3,
+        ).strip()
+        fecha_iso, version = salida.split("|", 1)
+        fecha = datetime.fromisoformat(fecha_iso).astimezone(ZoneInfo("America/Santiago"))
+        st.sidebar.caption(f"{fecha:%d/%m/%Y · %H:%M} h (Chile)")
+        st.sidebar.caption(f"Versión: {version}")
+    except (OSError, SubprocessError, ValueError, KeyError):
+        st.sidebar.caption("Fecha de versión no disponible.")
 
 
 aplicar_estilos()
@@ -29,7 +52,8 @@ st.html("""<style>
 </style>""")
 
 config_guardada = cargar_configuracion()
-with st.sidebar.expander("Configuración de costos", icon=":material/settings:"):
+with st.sidebar.container(border=True):
+    st.markdown(":material/settings: **Configuración de costos**")
     texto_filamento = st.text_input(
         "Filamento ($/kg)",
         value=formatear_clp(config_guardada["precio_filamento_kg"]),
@@ -116,6 +140,7 @@ if st.session_state.pop("volver_a_pedidos", False):
     st.session_state["pagina_activa"] = PAGINA_PEDIDOS
 
 transferencia_ui()
+mostrar_version_app()
 recordar_ui(PAGINAS[0])
 pagina_activa = st.segmented_control(
     "Navegación",
