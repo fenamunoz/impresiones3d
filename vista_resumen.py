@@ -204,29 +204,6 @@ def mostrar_resumen():
     )
     pagadas = ventas_periodo["pago_validado"].fillna(False).eq(True)
     cobradas, pendientes = ventas_periodo.loc[pagadas], ventas_periodo.loc[~pagadas]
-    for col, (titulo, grupo, estado) in zip(
-        st.columns(3),
-        [
-            ("Ventas pagadas", cobradas, "Pagado"),
-            ("Pendiente de cobro", pendientes, "Pendiente de pago"),
-            ("Gastos e insumos", gastos_periodo, "Gastos"),
-        ],
-    ):
-        campo = "monto" if estado == "Gastos" else "precio_venta"
-        if indicador_ui(col, titulo, formatear_clp(grupo[campo].sum()), "periodo_" + estado):
-            if estado == "Gastos":
-                detalle_ui(titulo, grupo)
-            else:
-                seleccionar_ventas_ui(estado)
-    if ventas_periodo[["precio_venta", "costo_total"]].isna().any().any():
-        st.caption("Totales parciales por datos faltantes de precio o costo.")
-    total_periodo = ventas_periodo["precio_venta"].sum()
-    if total_periodo > 0 and 0 <= cobradas["precio_venta"].sum() <= total_periodo:
-        avance = float(cobradas["precio_venta"].sum() / total_periodo)
-        st.progress(avance, text=f"{avance:.1%} cobrado")
-    # VENTAS DEL PERÍODO
-    # -----------------------------------------------------
-
     anticipos = [
         dict(
             Cliente=ped["cliente"],
@@ -243,20 +220,46 @@ def mostrar_resumen():
             or fecha_inicio <= date.fromisoformat(p["fecha_anticipo"]) <= fecha_fin
         )
     ]
-    if anticipos:
-        if indicador_ui(
-            st, "Anticipos por imprimir", formatear_clp(sum(x["Monto"] for x in anticipos)), "anticipos"
-        ):
-            st.session_state["ver_anticipos"] = not st.session_state.get("ver_anticipos")
-        if st.session_state.get("ver_anticipos"):
+    monto_pagado = cobradas["precio_venta"].sum()
+    monto_pendiente = pendientes["precio_venta"].sum()
+    monto_anticipos = sum(x["Monto"] for x in anticipos)
+    monto_cobrado = monto_pagado + monto_anticipos
+
+    col_pagadas, col_anticipos, col_total, col_pendiente, col_gastos = st.columns(5)
+    if indicador_ui(col_pagadas, "Ventas pagadas", formatear_clp(monto_pagado), "periodo_Pagado"):
+        seleccionar_ventas_ui("Pagado")
+    if indicador_ui(col_anticipos, "Anticipos por imprimir", formatear_clp(monto_anticipos), "periodo_anticipos"):
+        st.session_state["ver_anticipos"] = not st.session_state.get("ver_anticipos", False)
+    if indicador_ui(col_total, "Total cobrado de ventas", formatear_clp(monto_cobrado), "periodo_total_cobrado"):
+        detalle_ui("Total cobrado de ventas", pd.DataFrame([
+            {"Concepto": "Ventas pagadas", "Monto": formatear_clp(monto_pagado)},
+            {"Concepto": "Anticipos por imprimir", "Monto": formatear_clp(monto_anticipos)},
+            {"Concepto": "Total cobrado", "Monto": formatear_clp(monto_cobrado)},
+        ]))
+    if indicador_ui(col_pendiente, "Pendiente de cobro", formatear_clp(monto_pendiente), "periodo_Pendiente de pago"):
+        seleccionar_ventas_ui("Pendiente de pago")
+    if indicador_ui(col_gastos, "Gastos e insumos", formatear_clp(gastos_periodo["monto"].sum()), "periodo_Gastos"):
+        detalle_ui("Gastos e insumos", gastos_periodo)
+
+    if st.session_state.get("ver_anticipos"):
+        with st.container(border=True):
+            st.markdown("**Detalle de anticipos por imprimir**")
+            if not anticipos:
+                st.caption("No hay anticipos abiertos en el período.")
             for n, anticipo in enumerate(anticipos):
                 c, d, e = st.columns([1, 3, 1])
                 nombre = anticipo["Cliente"]
-                c.button(
-                    nombre, key=f"ant_{n}", type="tertiary", on_click=ver_cliente_ui, args=(nombre,)
-                )
+                c.button(nombre, key=f"ant_{n}", type="tertiary", on_click=ver_cliente_ui, args=(nombre,))
                 d.text(f"{anticipo['Producto']} · {anticipo['Fecha']}")
                 e.text(formatear_clp(anticipo["Monto"]))
+
+    if ventas_periodo[["precio_venta", "costo_total"]].isna().any().any():
+        st.caption("Totales parciales por datos faltantes de precio o costo.")
+    total_periodo = ventas_periodo["precio_venta"].sum()
+    if total_periodo > 0 and 0 <= monto_pagado <= total_periodo:
+        avance = float(monto_pagado / total_periodo)
+        st.progress(avance, text=f"{avance:.1%} cobrado de las ventas registradas (sin anticipos abiertos)")
+
     total_ventas = ventas_periodo["precio_venta"].sum() if not ventas_periodo.empty else 0
 
     costo_ventas = ventas_periodo["costo_total"].sum() if not ventas_periodo.empty else 0
@@ -487,16 +490,16 @@ def mostrar_resumen():
 
     etiquetas = (
         alt.Chart(base)
-        .mark_text(dy=-10, fontSize=12, fontWeight="bold")
+        .mark_text(dy=-10, color="white", fontSize=14, fontWeight="bold")
         .encode(x=alt.X("Persona:N", sort=PERSONAS), y=alt.Y("AlturaTexto:Q"), text="Texto:N")
     )
 
-    grafico = (barras_costo + barras_pago + etiquetas).properties(height=320).configure_view(stroke=None)
+    grafico = _grafico_blanco((barras_costo + barras_pago + etiquetas).properties(height=320))
 
     with st.container(border=True):
         st.markdown("**Cargos y pagos por socio**")
         st.caption(":blue[●] Cargos del período  ·  :green[●] Pagos y adelantos  ·  Etiquetas: diferencia del período")
-        st.altair_chart(grafico, use_container_width=True)
+        st.altair_chart(grafico, width="stretch", theme=None)
 
 
 
@@ -523,8 +526,10 @@ def _estilos_dashboard():
     [class*="st-key-indicador_periodo_Pendiente"] button {border-top: 3px solid #fb923c;}
     [class*="st-key-indicador_caja_favor"] button,
     [class*="st-key-indicador_caja_ventas"] button,
+    [class*="st-key-indicador_periodo_total_cobrado"] button,
     [class*="st-key-indicador_periodo_Pagado"] button {border-top: 3px solid #22c55e;}
     [class*="st-key-indicador_caja_gastos"] button {border-top: 3px solid #a78bfa;}
+    [class*="st-key-indicador_periodo_anticipos"] button {border-top: 3px solid #60a5fa;}
     </style>""")
 
 
@@ -543,6 +548,16 @@ def _datos_graficos(cobradas, pendientes, impresiones, componentes):
     return cobros, costos
 
 
+def _grafico_blanco(grafico):
+    return (grafico.configure_view(stroke=None)
+            .configure_axis(labelColor="white", titleColor="white", labelFontSize=12,
+                            titleFontSize=12, gridColor="#374151", domainColor="#6b7280",
+                            tickColor="#6b7280")
+            .configure_legend(labelColor="white", titleColor="white", labelFontSize=13)
+            .configure_title(color="white")
+            .configure(background="transparent"))
+
+
 def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
     cobros, costos = _datos_graficos(cobradas, pendientes, impresiones, componentes)
     col_cobros, col_costos = st.columns(2)
@@ -551,25 +566,26 @@ def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
         st.caption("Según el estado de pago actual de las ventas del período.")
         total = float(cobros["Monto"].sum())
         pagado = float(cobros.loc[cobros["Estado"] == "Pagado", "Monto"].iloc[0])
-        colores = alt.Color("Estado:N", scale=alt.Scale(
-            domain=["Pagado", "Pendiente"], range=["#22c55e", "#fb923c"]),
-            legend=alt.Legend(title=None, orient="bottom"))
+        cobros["Leyenda"] = cobros["Estado"] + " · " + cobros["Monto CLP"]
+        colores = alt.Color("Leyenda:N", scale=alt.Scale(
+            domain=cobros["Leyenda"].tolist(), range=["#22c55e", "#fb923c"]),
+            legend=alt.Legend(title=None, orient="bottom", labelLimit=240, symbolType="circle"))
         tooltip = ["Estado:N", alt.Tooltip("Monto CLP:N", title="Monto")]
         if total > 0 and cobros["Monto"].ge(0).all():
             anillo = alt.Chart(cobros).mark_arc(innerRadius=66, outerRadius=100).encode(
                 theta=alt.Theta("Monto:Q", stack=True), color=colores, tooltip=tooltip)
             centro = pd.DataFrame({"Porcentaje": [f"{pagado / total:.0%}"], "Etiqueta": ["cobrado"]})
-            cifra = alt.Chart(centro).mark_text(fontSize=30, fontWeight="bold", dy=-9).encode(text="Porcentaje:N")
-            texto = alt.Chart(centro).mark_text(fontSize=12, dy=17).encode(text="Etiqueta:N")
-            st.altair_chart((anillo + cifra + texto).properties(height=260).configure_view(stroke=None), use_container_width=True)
+            cifra = alt.Chart(centro).mark_text(color="white", fontSize=30, fontWeight="bold", dy=-9).encode(text="Porcentaje:N")
+            texto = alt.Chart(centro).mark_text(color="white", fontSize=14, dy=17).encode(text="Etiqueta:N")
+            st.altair_chart(_grafico_blanco((anillo + cifra + texto).properties(height=260)), width="stretch", theme=None)
         elif cobros["Monto"].ne(0).any():
             barras = alt.Chart(cobros).mark_bar(cornerRadiusEnd=4).encode(
                 y=alt.Y("Estado:N", title=None, sort=["Pagado", "Pendiente"]),
                 x=alt.X("Monto:Q", title="Monto ($)"), color=colores, tooltip=tooltip)
-            st.altair_chart(barras.properties(height=260).configure_view(stroke=None), use_container_width=True)
+            st.altair_chart(_grafico_blanco(barras.properties(height=260)), width="stretch", theme=None)
         else:
             st.info("Sin montos de ventas para el período.")
-        st.caption(f"Pagado: {formatear_clp(pagado)}  ·  Pendiente: {formatear_clp(cobros.loc[cobros['Estado'] == 'Pendiente', 'Monto'].iloc[0])}")
+        st.caption("Total de ventas registradas: " + formatear_clp(total))
 
     with col_costos, st.container(border=True):
         st.markdown("**Composición del costo de producción**")
@@ -581,7 +597,7 @@ def _graficos_actividad(cobradas, pendientes, impresiones, componentes):
                 x=alt.X("Monto:Q", title="Monto ($)", axis=alt.Axis(format="~s", gridOpacity=.22)),
                 color=alt.Color("Concepto:N", scale=alt.Scale(domain=orden, range=["#60a5fa", "#fbbf24", "#a78bfa"]), legend=None),
                 tooltip=["Concepto:N", alt.Tooltip("Monto CLP:N", title="Monto")])
-            st.altair_chart(barras.properties(height=260).configure_view(stroke=None), use_container_width=True)
+            st.altair_chart(_grafico_blanco(barras.properties(height=260)), width="stretch", theme=None)
         else:
             st.info("Sin costos de producción para el período.")
         st.caption("Suma de componentes: " + formatear_clp(costos["Monto"].sum()))
@@ -594,7 +610,7 @@ def _abrir_venta_historial(identificador):
 
 
 def _mostrar_filas_ventas(detalle):
-    anchos = [0.7, 0.5, 1.2, 3.6, 1.3, 1, 1, 1.5]
+    anchos = [0.42, 0.5, 1.2, 4.1, 1.3, 1, 1, 1.5]
     titulos = ["ID", "Fecha", "Modelo", "Precio de venta", "Costo", "Ganancia", "Pago"]
     with st.container(border=True, gap="xxsmall"):
         for celda, titulo in zip(st.columns(anchos, gap="small")[1:], titulos):
@@ -604,8 +620,10 @@ def _mostrar_filas_ventas(detalle):
             celdas = st.columns(anchos, gap="small", vertical_alignment="center")
             global_ui = bool(fila.get("es_pedido_global", False))
             cliente = fila.get("cliente_venta", "")
+            cliente = str(cliente).strip() if pd.notna(cliente) else ""
+            modelo = str(fila["modelo"])
             celdas[0].button(
-                "Ir a →",
+                "↗",
                 type="tertiary",
                 key=f"ir_venta_{global_ui}_{identificador}",
                 help="Ver pedido" if global_ui else f"Ver impresión #{identificador} en Historial",
@@ -616,24 +634,25 @@ def _mostrar_filas_ventas(detalle):
             valores = [
                 identificador,
                 fecha.strftime("%d/%m/%Y") if pd.notna(fecha) else "—",
-                fila["modelo"],
+                modelo,
                 *(
                     formatear_clp(fila[k]) if pd.notna(fila[k]) else "—"
                     for k in ("precio_venta", "costo_total", "ganancia")
                 ),
                 fila["Pago"],
             ]
-            for celda, valor in zip(celdas[1:], valores):
-                celda.text(str(valor))
-            if cliente:
-                celdas[3].button(
-                    cliente,
-                    key=f"cli_{global_ui}_{identificador}",
-                    type="tertiary",
-                    on_click=ver_cliente_ui,
-                    args=(cliente,),
-                    help="Ver pedidos del cliente",
-                )
+            for indice, (celda, valor) in enumerate(zip(celdas[1:], valores)):
+                if indice == 2 and cliente:
+                    celda.button(
+                        f"{modelo} ({cliente})",
+                        key=f"cli_{global_ui}_{identificador}",
+                        type="tertiary",
+                        on_click=ver_cliente_ui,
+                        args=(cliente,),
+                        help="Ver pedidos del cliente",
+                    )
+                else:
+                    celda.text(str(valor))
 
 
 def seleccionar_ventas_ui(estado):
