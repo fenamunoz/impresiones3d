@@ -1,4 +1,5 @@
 from datetime import date
+from html import escape
 
 import streamlit as st
 from constantes import FONDO, PERSONAS
@@ -154,14 +155,18 @@ def mostrar_historial():
                     ):
                         st.session_state.pop("confirmar_eliminar_imp_id", None)
                         editar_impresion_desde_fila(visibles.loc[indice])
-                    for celda, valor in zip(celdas[1:-1], fila.iloc[:-1]):
-                        celda.text(str(valor))
-
                     enlace = str(visibles.loc[indice].get("link", "")).strip()
-                    if enlace.lower().startswith(("https://", "http://")):
-                        celdas[4].link_button("Ver modelo ↗", enlace)
-                    elif destacada is not None:
-                        celdas[4].caption("Sin enlace guardado")
+                    for pos, (celda, valor) in enumerate(zip(celdas[1:-1], fila.iloc[:-1]), 1):
+                        if pos == 4 and enlace.lower().startswith(("https://", "http://")):
+                            celda.markdown(
+                                f'<div style="overflow-wrap:anywhere">{escape(str(valor))}'
+                                f'<br><a href="{escape(enlace, quote=True)}" target="_blank" '
+                                'rel="noopener noreferrer" style="color:#65b5ff !important;'
+                                'font-size:12px; text-decoration:underline">Ver modelo ↗</a></div>',
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            celda.text(str(valor))
 
                     pago = celdas[-1]
                     if fila["Pago"] == "—" or fila["Pago"].startswith("Pedido ·"):
