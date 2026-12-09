@@ -324,10 +324,52 @@ def aplicar_fila_pedido(
     st.rerun()
 
 
+def editar_cliente_pedido(pedido, base):
+    n = int(pedido["id"])
+    anterior = pedido["cliente"]
+    with st.form(f"{base}_cliente", border=False):
+        campo, boton = st.columns([4, 1.5], vertical_alignment="bottom")
+        nombre = campo.text_input("Nombre del cliente", value=anterior,
+                                  key=f"{base}_nombre_cliente",
+                                  help=f"Solo se cambiará el nombre del pedido #{n}.")
+        guardar = boton.form_submit_button("Guardar nombre")
+    if not guardar:
+        return
+    nuevo = " ".join(nombre.split())
+    if not nuevo:
+        st.warning("Escribe el nombre del cliente.")
+        return
+    if nuevo == anterior:
+        st.caption("El nombre sigue igual.")
+        return
+    try:
+        filas = (db_pedidos().table("pedidos_venta").update({"cliente": nuevo})
+                 .eq("id", n).eq("destino", "Venta").eq("cliente", anterior).execute().data)
+    except Exception:
+        st.error("No se pudo confirmar el cambio. Actualiza la página y revisa el pedido.")
+        return
+    if not filas:
+        st.warning("El pedido cambió mientras lo editabas. Actualiza la página para revisarlo.")
+        return
+    estado = st.session_state
+    if estado.get("ped_ui_cliente"):
+        estado["ped_ui_cliente"] = nuevo
+    if estado.get("buscar_ui_ped"):
+        estado["_buscar_renombrado"] = f"#{n}"
+    activo = estado.get("producto_activo")
+    if activo and activo.get("pedido") == n:
+        activo["cliente"] = nuevo
+    estado.pop("cliente_en_edicion", None)
+    estado["mensaje"] = f"Nombre actualizado en el pedido #{n}."
+    st.rerun()
+
+
 def editar_filas_pedido(pedido, productos):
     estado = st.session_state
     n = pedido["id"]
     base = f"fila_{estado['sesion_edicion']}_{n}"
+    if pedido["destino"] == "Venta":
+        editar_cliente_pedido(pedido, base)
     anchos = [2.4, 4, 1.2, 1]
     for col, titulo in zip(st.columns(anchos), ("Producto", "Link o ID de MakerWorld", "", "")):
         if titulo:
@@ -372,7 +414,7 @@ def editar_filas_pedido(pedido, productos):
                 estado.pop("fila_por_quitar", None)
                 st.rerun()
     if pedido["fecha_pago"]:
-        st.caption("Pedido cerrado. Solo se pueden modificar los links.")
+        st.caption("Pedido cerrado. Puedes corregir los links y el nombre del cliente en ventas.")
         return
     if estado.get("pedido_nuevo_producto") != n:
         if st.button("＋ Agregar producto", key=base + "_agregar"):
@@ -494,6 +536,8 @@ def vincular_existente(pedido, producto, pendientes):
 
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
+    if "_buscar_renombrado" in st.session_state:
+        st.session_state["buscar_ui_ped"] = st.session_state.pop("_buscar_renombrado")
     if aviso := st.session_state.pop("aviso_vinculo", None):
         st.success(aviso)
     nuevo, buscar = st.columns([1, 2], vertical_alignment="bottom")
@@ -588,7 +632,7 @@ def mostrar_pedidos():
                 "Listo" if editando else "✏️",
                 type="tertiary",
                 key=f"editar_persona_{n}",
-                help="Salir de edición" if editando else "Editar productos y links",
+                help="Salir de edición" if editando else "Editar cliente, productos y links",
                 on_click=alternar_edicion_pedido,
                 args=(grupo_cliente,),
             )
