@@ -13,7 +13,7 @@ from editores import (
 )
 from excel import excel_de_sesion
 from impresiones import cambiar_pago_venta
-from interfaz import coincide_ui, ver_persona_ui
+from interfaz import coincide_ui, ver_persona_ui, ver_cliente_ui
 from pedidos import pedidos_guardados
 from registros import cargar_gastos, cargar_impresiones, cargar_pagos
 from utilidades import formatear_clp, formatear_duracion, gramos_ui
@@ -51,6 +51,13 @@ def mostrar_historial():
     if historial_activo is None:
         historial_activo = HISTORIALES[0]
 
+    por_producto = {}
+    if historial_activo == HISTORIALES[0] and not impresiones.empty and impresiones["producto_pedido_id"].notna().any():
+        por_producto = {
+            prod["id"]: (ped["id"], ped.get("cliente") or ped["destino"])
+            for ped in pedidos_guardados(detalle=True)
+            for prod in ped["productos_pedido"]
+        }
     destacada = st.session_state.get("impresion_destacada")
     if historial_activo != HISTORIALES[0]:
         st.session_state.pop("impresion_destacada", None)
@@ -105,13 +112,7 @@ def mostrar_historial():
                 )
                 visibles = filtrar_cobros_historial(visibles, estado_cobro, orden_imp)
         if consulta.strip() and not visibles.empty:
-            clientes = {}
-            if historial_activo == HISTORIALES[0]:
-                clientes = {
-                    p["id"]: ped["cliente"]
-                    for ped in pedidos_guardados(detalle=True)
-                    for p in ped["productos_pedido"]
-                }
+            clientes = {k: v[1] for k, v in por_producto.items()}
             visibles = visibles.loc[
                 visibles.apply(
                     lambda r: coincide_ui(
@@ -181,7 +182,8 @@ def mostrar_historial():
                 "Pago",
             ]
 
-            anchos = [0.65, 0.45, 1, 0.85, 2.7, 1.55, 0.65, 0.95, 1, 1, 1.4]
+            tabla_impresiones.insert(1, "Pedido", "")
+            anchos = [0.58, 0.53, 0.85, 1.1, 0.87, 2.45, 1.18, 0.8, 0.9, 1.1, 1, 0.85]
             with st.container(border=True):
                 encabezados = st.columns(anchos, gap="small")
                 for columna, nombre in zip(encabezados[1:], tabla_impresiones.columns):
@@ -199,7 +201,19 @@ def mostrar_historial():
                         editar_impresion_desde_fila(visibles.loc[indice])
                     enlace = str(visibles.loc[indice].get("link", "")).strip()
                     for pos, (celda, valor) in enumerate(zip(celdas[1:-1], fila.iloc[:-1]), 1):
-                        if pos == 3 and valor in PERSONAS + ["Todos", "Venta"]:
+                        if pos == 2:
+                            destino = por_producto.get(visibles.at[indice, "producto_pedido_id"])
+                            if destino:
+                                numero, cliente = destino
+                                celda.button(
+                                    f":blue[**#{numero}**]", type="tertiary",
+                                    key=f"ir_pedido_hist_{int(fila['ID'])}",
+                                    help=f"Abrir pedido #{numero} · {cliente}",
+                                    on_click=ver_cliente_ui, args=(cliente, numero),
+                                )
+                            else:
+                                celda.caption("—")
+                        elif pos == 4 and valor in PERSONAS + ["Todos", "Venta"]:
                             celda.button(
                                 str(valor),
                                 type="tertiary",
