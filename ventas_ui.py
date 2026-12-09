@@ -157,14 +157,18 @@ def revisar_ventas(datos):
             confirmado = st.checkbox("Verifiqué el abono en la cartola y que no se ingresó como anticipo ni aporte.",key=f"ok_{clave}_{fecha}_{monto}_{ref}")
             valido = valido and confirmado
         st.caption("Se crea un producto por impresión. Se conservan costos, fechas de impresión, placas y stock.")
-        with st.form("guardar_hist_"+clave, clear_on_submit=True):
-            codigo = st.text_input("Código de acceso del equipo",type="password")
-            guardar = st.form_submit_button("Crear pedido y registrar cobro" if cobrar else "Crear pedido", disabled=not valido)
+        if cobrar:
+            with st.form("cobrar_hist_"+clave, clear_on_submit=True):
+                codigo = st.text_input("Código de acceso para registrar la transferencia", type="password")
+                guardar = st.form_submit_button("Crear pedido y registrar cobro", disabled=not valido)
+            if guardar:
+                acceso = str(st.secrets.get("gmail", {}).get("acceso", "")).strip()
+                if len(acceso) < 16 or not hmac.compare_digest(acceso.encode(), codigo.strip().encode()):
+                    st.error("Revisa el código de acceso del equipo.")
+                    return
+        else:
+            guardar = st.button("Crear pedido", key="crear_hist_"+clave, disabled=not valido, type="primary")
         if guardar:
-            acceso = str(st.secrets.get("gmail",{}).get("acceso","")).strip()
-            if len(acceso)<16 or not hmac.compare_digest(acceso.encode(),codigo.strip().encode()):
-                st.error("Revisa el código de acceso del equipo.")
-                return
             try:
                 pedido = db_pedidos().rpc("pedido_desde_historial_3d",dict(p_cliente=cliente,p_filas=filas,
                     p_entrega=entrega.isoformat() if entrega else None,p_cobro=fecha.isoformat() if fecha else None,
