@@ -578,6 +578,7 @@ def resumen_cobros(filas):
 
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
+    st.caption("Vista por cliente · P2")
     if "_buscar_renombrado" in st.session_state:
         st.session_state["buscar_ui_ped"] = st.session_state.pop("_buscar_renombrado")
     if aviso := st.session_state.pop("aviso_vinculo", None):

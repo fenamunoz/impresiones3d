@@ -21,6 +21,7 @@ from utilidades import formatear_clp, formatear_duracion, gramos_ui
 
 def mostrar_historial():
     st.subheader("📋 Historial")
+    st.caption("Acceso a pedidos · H2")
 
     impresiones = cargar_impresiones()
     pagos = cargar_pagos()
