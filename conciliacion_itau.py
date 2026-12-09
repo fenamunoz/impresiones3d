@@ -9,6 +9,8 @@ from pedidos import pedidos_guardados, hoy_chile
 from utilidades import formatear_clp
 
 _CACHE = '_itau_lectura_sesion'
+_AUTH = '_itau_autorizacion_sesion'
+_AUTH_TTL = 8 * 60 * 60
 
 
 def _codigo_ok(valor, acceso):
@@ -65,14 +67,31 @@ def mostrar_conciliacion(leer_itau):
     if len(acceso) < 16 or ''.join(acceso.split()) == clave:
         st.warning('Usa un código de acceso separado de la contraseña de aplicación, de al menos 16 caracteres.')
         return
-    with st.form('itau_leer', clear_on_submit=True):
-        codigo = st.text_input('Código de acceso del equipo', type='password')
-        leer = st.form_submit_button('Buscar transferencias')
-    if leer:
+    # Autorización aislada por sesión de Streamlit, no compartida entre usuarios.
+    import hashlib
+    huella = hashlib.sha256(acceso.encode()).hexdigest()
+    auth = st.session_state.get(_AUTH)
+    if not auth or time.monotonic() - auth[0] >= _AUTH_TTL or not hmac.compare_digest(auth[1], huella):
+        st.session_state.pop(_AUTH, None)
         st.session_state.pop(_CACHE, None)
+        with st.form('itau_autorizar', clear_on_submit=True):
+            codigo = st.text_input('Código de acceso del equipo', type='password')
+            desbloquear = st.form_submit_button('Desbloquear transferencias')
+        if not desbloquear:
+            return
         if not _codigo_ok(codigo, acceso):
             st.error('Código incorrecto.')
             return
+        st.session_state[_AUTH] = (time.monotonic(), huella)
+        st.rerun()
+    c_leer, c_cerrar = st.columns([3, 1])
+    leer = c_leer.button('Buscar transferencias', key='itau_leer_sesion', type='primary')
+    if c_cerrar.button('Bloquear', key='itau_bloquear'):
+        st.session_state.pop(_AUTH, None)
+        st.session_state.pop(_CACHE, None)
+        st.rerun()
+    if leer:
+        st.session_state.pop(_CACHE, None)
         try:
             with st.spinner('Consultando Gmail…'):
                 filas, omitidos, total = leer_itau(cfg['correo'].strip(), clave)
@@ -141,11 +160,10 @@ def mostrar_conciliacion(leer_itau):
             st.caption('Desvincular no anula ni vuelve a registrar el pago. Después puedes corregir el estado de cobro en Historial o Pedidos.')
             with st.form('itau_quitar_'+ref, clear_on_submit=True):
                 seguro = st.checkbox('Entiendo que las impresiones seguirán pagadas.')
-                codigo = st.text_input('Código de acceso', type='password')
                 quitar = st.form_submit_button('Desvincular', disabled=not seguro)
             if quitar:
-                if not seguro or not _codigo_ok(codigo, acceso):
-                    st.error('Verifica el código y la confirmación.')
+                if not seguro:
+                    st.error('Confirma que deseas desvincular.')
                     return
                 try:
                     ok = db.rpc('desvincular_itau_3d', dict(p_referencia=ref,p_pedido=registro['pedido'])).execute().data
@@ -189,11 +207,10 @@ def mostrar_conciliacion(leer_itau):
     clave_form = f'itau_confirmar_{ref}_{pid}_{pagadas}_' + '_'.join(map(str,sorted(ids)))
     with st.form(clave_form, clear_on_submit=True):
         confirmado = st.checkbox('Verifiqué la cartola, el cliente y que este abono no corresponde a otro pago, aporte o anticipo.')
-        codigo = st.text_input('Código de acceso', type='password')
         confirmar = st.form_submit_button('Vincular transferencia', disabled=not valido)
     if confirmar:
-        if not valido or not confirmado or not _codigo_ok(codigo,acceso):
-            st.error('Confirma la verificación y el código de acceso.')
+        if not valido or not confirmado:
+            st.error('Confirma la verificación del abono.')
             return
         try:
             db.rpc('conciliar_itau_3d',dict(p_referencia=numero,p_pedido=pid,p_impresiones=ids,p_monto=monto,p_fecha=fecha.date().isoformat(),p_pagadas=pagadas)).execute()
