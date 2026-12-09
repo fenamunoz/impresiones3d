@@ -24,6 +24,13 @@ from pedidos import pedidos_guardados
 from utilidades import formatear_duracion, gramos_ui, numero_seguro
 
 
+def revisar_pedido_bambu(tarea, opcion):
+    preparar_bambu(tarea, opcion)
+    # El pedido viaja con esta placa aunque Streamlit reconstruya los controles.
+    producto = dict(st.session_state["producto_activo"])
+    st.session_state["bambu_activo"] = dict(tarea, _pedido_revisado=producto)
+
+
 def sugerir_pedidos(tareas, asociados, opciones):
     """Cada producto disponible se sugiere una vez. Las canceladas van al final."""
     from collections import defaultdict, deque
@@ -88,7 +95,7 @@ def mostrar_bambu():
         inicio = len(registros)
         bloque = leer_supabase(
             db.table("impresiones")
-            .select("id,fecha,persona,modelo,link,gramos")
+            .select("id,fecha,persona,modelo,link,gramos,horas,producto_pedido_id,precio_venta,pago_validado")
             .order("id", desc=True)
             .range(inicio, inicio + 499)
         ).data
@@ -116,6 +123,8 @@ def mostrar_bambu():
         "Descartadas": descartadas,
     }
     vista = st.radio("Mostrar", list(vistas), horizontal=True, key="vista_bambu")
+    if vista == "Vinculadas":
+        revisar(db, archivo, vinculos, por_id)
     st.caption(
         f"{len(pendientes)} pendientes · {len(coincidencias)} con coincidencia por revisar · Horario de Chile"
     )
@@ -265,6 +274,8 @@ def mostrar_bambu():
             if actual is not None:
                 if actual in por_id:
                     mostrar_registro_placa(destino, por_id[actual], cantidades, saldos)
+                    if not restaurar and modo != (k, "quitar"):
+                        asignar_producto(destino, por_id[actual], opciones, k, db)
                 else:
                     destino.write(f"Vinculada a #{actual}")
                 if not restaurar:
@@ -349,7 +360,7 @@ def mostrar_bambu():
                 aceptar.button(
                     "Revisar",
                     key=f"pedido_{k}_{pedido}",
-                    on_click=preparar_bambu,
+                    on_click=revisar_pedido_bambu,
                     args=(t, opciones[pedido]),
                 )
             nueva.button(
@@ -359,3 +370,150 @@ def mostrar_bambu():
                 args=(t, None),
                 help="Abrir el formulario de una nueva impresión",
             )
+
+
+def propuesta(placas):
+    from datetime import datetime
+    from math import isfinite
+    gramos = segundos = 0
+    fuentes = set()
+    for t in placas:
+        if not t or t.get("descartada") or str(t.get("status")) != "2":
+            raise ValueError("Ausente, descartada o sin finalizar")
+        g = float(t.get("weight") or 0)
+        try:
+            a,b = [datetime.fromisoformat(str(t[k]).replace("Z","+00:00")) for k in ("startTime","endTime")]
+            s = (b-a).total_seconds()
+            if s <= 0:
+                raise ValueError
+            fuentes.add("Inicio a fin")
+        except (ValueError, TypeError, KeyError):
+            s = float(t.get("costTime") or 0)
+            fuentes.add("Tiempo informado")
+        if not all(isfinite(x) and x > 0 for x in (g,s)):
+            raise ValueError("Falta peso o duración")
+        gramos += g
+        segundos += s
+    return round(gramos,4), segundos/3600, " + ".join(sorted(fuentes))
+
+
+def revisar(db, archivo, vinculos, por_id):
+    import json, hashlib
+    from collections import defaultdict
+    grupos = defaultdict(list)
+    indice = {str(t["id"]):t for t in archivo}
+    for k,i in vinculos.items():
+        grupos[i].append(k)
+    if not grupos:
+        return
+    with st.expander("Revisar tiempo y filamento de las vinculadas", expanded=True):
+        if aviso := st.session_state.pop("revision_ok",None):
+            st.success(aviso)
+        st.caption("Todas las vinculadas, sin filtros. Inicio a fin incluye pausas. Si faltan fechas se usa costTime. El peso de Bambu puede ser estimado.")
+        filas, opciones = [], {}
+        for i in sorted(grupos,reverse=True):
+            r = por_id.get(i) or {}
+            fila = {"ID":i,"Modelo":r.get("modelo"),"Placas":len(grupos[i]),"App (g)":r.get("gramos"),"App (min)":round(numero_seguro(r.get("horas"))*60,2)}
+            try:
+                g,h,fuente = propuesta([indice.get(k) for k in grupos[i]])
+                if not r:
+                    raise ValueError("Sin impresión")
+                cambio = abs(g-float(r["gramos"]))>.001 or abs(h-float(r["horas"]))*3600>1
+                fila.update({"Bambu (g)":g,"Bambu (min)":round(h*60,2),"Tiempo":fuente,"Estado":"Revisar" if cambio else "Coincide"})
+                if cambio:
+                    opciones[i]=(g,h)
+            except (TypeError,ValueError) as exc:
+                fila["Estado"]=str(exc)
+            filas.append(fila)
+        st.dataframe(filas,hide_index=True,use_container_width=True)
+        if not opciones:
+            st.info("No hay diferencias con datos completos para aplicar.")
+            return
+        i=st.selectbox("Impresión por corregir",list(opciones),index=None,format_func=lambda j:f'#{j} · {por_id[j]["modelo"]}')
+        if i is None:
+            return
+        g,h=opciones[i]
+        for k in grupos[i]:
+            t=indice[k]
+            st.text(f'{k} · {t.get("title")} · {t.get("weight")} g · {t.get("startTime")} → {t.get("endTime")}')
+        r=leer_supabase(db.table("impresiones").select("*").eq("id",i)).data[0]
+        try:
+            m=r["materiales"]
+            if isinstance(m,str):
+                m=json.loads(m)
+            previo=sum(float(x["Total a descontar"]) for x in m)
+            if previo<=0 or not all(float(x["Total a descontar"])>0 for x in m):
+                raise ValueError
+            if abs(sum(float(x["Gramos modelo"]) for x in m)-float(r["gramos"]))>.05 or float(r["horas"])<=0:
+                raise ValueError
+            cm,ce,cd,ct=[float(r[c]) for c in ("costo_material","costo_electricidad","costo_depreciacion","costo_total")]
+        except (KeyError,ValueError,TypeError):
+            st.warning("Falta desglose compatible de materiales, costos u horas. Se conserva el registro.")
+            return
+        st.write(f'Consumo anterior con purga {previo:.2f} g · Tiempo anterior {float(r["horas"])*60:.2f} min')
+        clave=f'{i}_{g}_{h}_{previo}'
+        total=st.number_input("Consumo total en gramos, incluida la purga",min_value=0.00001,value=float(g),format="%.3f",key="g"+clave)
+        horas=st.number_input("Duración en minutos",min_value=0.00001,value=h*60,format="%.3f",key="h"+clave)/60
+        st.caption("Si Bambu excluye la purga, súmala arriba. Se propone la proporción anterior por color. Corrígela si corresponde.")
+        pesos=[]
+        for n,x in enumerate(m):
+            pesos.append(st.number_input(f'{x["Material"]} · {x["Color"]} (g)',min_value=0.0,value=total*float(x["Total a descontar"])/previo,format="%.4f",key=f"peso{clave}_{total}_{n}"))
+        if abs(sum(pesos)-total)>.001 or min(pesos)<=0:
+            st.warning("Los gramos por color deben ser positivos y sumar el total.")
+            return
+        total=sum(pesos)
+        costo=ct+cm*(total/previo-1)+(ce+cd)*(horas/float(r["horas"])-1)
+        st.write(f'Stock {previo-total:+.2f} g · Costo CLP {ct:,.0f} → {costo:,.0f}')
+        st.caption("Se mantienen las tarifas históricas y ajustes manuales. La purga queda incluida en los gramos y en cero como extra. Se conservan precio y pagos.")
+        token=hashlib.sha256(str((r,pesos,horas,grupos[i])).encode()).hexdigest()
+        if st.checkbox("Confirmo que están todas las placas y revisé los consumos",key=token):
+            if st.button("Aplicar corrección",key="aplicar"+token):
+                try:
+                    db.rpc("corregir_vinculada",dict(p_id=i,p_antes=r,p_tareas=sorted(grupos[i]),p_pesos=pesos,p_horas=horas)).execute()
+                except Exception as e:
+                    st.error("No se pudo confirmar el cambio. Actualiza y revisa el SQL, los lotes y el stock.")
+                    st.caption(str(getattr(e,"message",""))[:220])
+                    return
+                st.session_state["revision_ok"]=f"Impresión #{i} corregida."
+                st.rerun()
+
+def asignar_producto(col, registro, opciones, clave, db):
+    if registro.get("producto_pedido_id") is not None:
+        col.caption(f"✅ Asociada al producto #{registro['producto_pedido_id']}")
+        return
+    disponibles = [i for i, (ped, _, _) in opciones.items() if ped["destino"] == registro["persona"]]
+    if not disponibles:
+        col.caption("Sin pedido pendiente para este destino")
+        return
+    def etiqueta(i):
+        ped, prod, quedan = opciones[i]
+        return f"#{ped['id']} · {ped['cliente']} · {prod['nombre']} · {quedan} pendientes · fila {i}"
+    with col.popover("Vincular a pedido"):
+        pid = st.selectbox("Producto pendiente", disponibles, index=None,
+                           format_func=etiqueta, key=f"bprod_{clave}")
+        if pid is None:
+            return
+        ped, prod, quedan = opciones[pid]
+        anticipo = prod.get("anticipadas") or 0
+        cantidad = st.number_input("Unidades impresas", min_value=1,
+                    max_value=min(quedan, anticipo or quedan), value=1,
+                    key=f"buni_{clave}_{pid}_{quedan}")
+        if (anticipo or ped.get("fecha_pago")) and registro.get("pago_validado"):
+            st.warning("Ambos registros tienen pago. Revisa los cobros antes de vincular.")
+            return
+        if anticipo:
+            monto = (prod.get("precio_unitario") or 0) * cantidad
+            if registro.get("precio_venta") not in (None, 0, monto):
+                st.warning("El precio de la impresión difiere del anticipo. Revisa el monto.")
+                return
+            st.caption(f"Se aplicará el anticipo de ${monto:,} sin cobrar otra vez.".replace(",", "."))
+        st.caption(f"Se asociará la impresión #{registro['id']} completa, con todas sus placas. El stock se mantiene.")
+        if st.button("Confirmar vínculo", key=f"basig_{clave}_{pid}_{registro['id']}"):
+            try:
+                db.rpc("vincular_impresion_pedido", dict(p_pedido=ped["id"], p_producto=pid,
+                       p_impresion=registro["id"], p_unidades=int(cantidad))).execute()
+            except Exception:
+                st.error("No se confirmó el vínculo. Actualiza la página y revisa los pagos y las unidades.")
+                return
+            st.session_state["aviso_bambu"] = f"Pedido #{ped['id']} · {prod['nombre']} · {cantidad} u. impresas."
+            st.rerun()

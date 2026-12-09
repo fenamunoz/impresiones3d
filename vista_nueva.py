@@ -55,6 +55,10 @@ def mostrar_nueva(
             )
         st.button("Volver a Bambu Lab", on_click=salir_bambu)
     activo = st.session_state.get("producto_activo")
+    if trabajo and "_pedido_revisado" in trabajo:
+        activo = trabajo["_pedido_revisado"]
+        st.session_state["producto_activo"] = activo
+        st.session_state["destino"] = activo["destino"]
     unidades = 1
     if activo:
         st.info(f"Pedido #{activo['pedido']} · {activo['cliente']} · {activo['nombre']}")
@@ -532,7 +536,8 @@ def mostrar_nueva(
             )
 
             if st.button(
-                "💾 Guardar impresión",
+                (f"💾 Guardar y marcar {unidades} u. impresas en pedido #{activo['pedido']}"
+                 if trabajo and activo else "💾 Guardar impresión"),
                 type="primary",
                 disabled=(
                     bool(faltantes)
@@ -594,6 +599,10 @@ def mostrar_nueva(
                         + ("· stock actualizado ✅" if necesidades else "· sin descuento de stock ✅")
                     )
 
+                    if trabajo and activo:
+                        st.session_state["mensaje"] += (
+                            f" · Pedido #{activo['pedido']} · {activo['nombre']} · {unidades} u. impresas"
+                        )
                     if trabajo:
                         st.session_state["volver_bambu"] = True
                     elif activo:

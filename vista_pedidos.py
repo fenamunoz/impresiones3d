@@ -427,8 +427,75 @@ def registrar_pago_fila(imp):
     st.rerun()
 
 
+def vincular_existente(pedido, producto, pendientes):
+    pid = producto["id"]
+    if not st.checkbox("Vincular impresión existente", key=f"vincular_existente_{pid}"):
+        return
+    try:
+        db = db_pedidos()
+        opciones = {}
+        while True:
+            pagina = (db.table("impresiones").select("id,fecha,modelo,precio_venta,pago_validado")
+                      .eq("persona", pedido["destino"]).is_("producto_pedido_id", "null")
+                      .order("id", desc=True).range(len(opciones), len(opciones)+499).execute().data)
+            antes = len(opciones)
+            opciones.update({i["id"]: i for i in pagina})
+            if len(pagina) < 500 or len(opciones) == antes:
+                break
+    except Exception:
+        st.error("No se pudieron consultar las impresiones. Vuelve a intentar.")
+        return
+    if not opciones:
+        st.caption("No hay impresiones sin pedido para este destino.")
+        return
+
+    def etiqueta(i):
+        r = opciones[i]
+        return f"#{i} · {r['fecha']} · {r['modelo']}"
+
+    iid = st.selectbox("Impresión sin pedido", list(opciones), index=None,
+                       format_func=etiqueta, key=f"elegir_imp_{pid}", placeholder="Busca por ID o modelo")
+    if iid is None:
+        return
+    fila = opciones[iid]
+    anticipo = producto.get("anticipadas") or 0
+    limite = min(pendientes, anticipo or pendientes)
+    unidades = st.number_input("Unidades impresas", min_value=1, max_value=limite,
+                               value=1, key=f"vinc_u_{pid}_{iid}_{limite}")
+    st.caption(f"Pedido #{pedido['id']} · {pedido['cliente']} · {producto['nombre']} · "
+               f"{unidades} de {pendientes} pendientes. No se descontará stock.")
+    if pedido["destino"] == "Venta":
+        precio = fila["precio_venta"]
+        st.caption("Precio de la impresión · " + (formatear_clp(precio) if precio else "Por definir"))
+        if (anticipo or pedido["fecha_pago"]) and fila["pago_validado"]:
+            st.warning("Ambos registros tienen pago. Revisa los cobros antes de vincular.")
+            return
+        if anticipo:
+            if not producto.get("precio_unitario") or (precio and precio != unidades * producto["precio_unitario"]):
+                st.warning("El monto de la impresión debe coincidir con las unidades anticipadas.")
+                return
+            st.caption("Se aplicará el anticipo ya registrado.")
+    if st.button(f"Confirmar vínculo con #{iid}", key=f"confirmar_vinc_{pid}_{iid}"):
+        try:
+            db.rpc("vincular_impresion_pedido", dict(p_pedido=pedido["id"], p_producto=pid,
+                   p_impresion=iid, p_unidades=int(unidades))).execute()
+        except Exception as exc:
+            if "PGRST202" in str(exc):
+                st.error("Ejecuta vincular_impresion.sql en Supabase.")
+            else:
+                st.error("No se confirmó el vínculo. Actualiza y revisa el destino, las unidades y los pagos.")
+            return
+        st.session_state["aviso_vinculo"] = (
+            f"Impresión #{iid} vinculada al pedido #{pedido['id']} · {producto['nombre']} · "
+            f"{unidades} u. impresas."
+        )
+        st.rerun()
+
+
 def mostrar_pedidos():
     st.subheader(PAGINA_PEDIDOS)
+    if aviso := st.session_state.pop("aviso_vinculo", None):
+        st.success(aviso)
     nuevo, buscar = st.columns([1, 2], vertical_alignment="bottom")
     consulta = buscar.text_input(
         "Buscar", placeholder="ID, modelo, cliente o persona", key="buscar_ui_ped"
@@ -580,7 +647,7 @@ def mostrar_pedidos():
                         else (f"{cantidad}/{total}" if total > 1 else "Pendiente")
                     )
 
-                avance.write(progreso(impresos))
+                avance.write("✅ Impreso" if impresos >= total else progreso(impresos))
                 if personal:
                     entrega_col.write("—")
                     pago_col.write("—")
@@ -662,7 +729,8 @@ def mostrar_pedidos():
                 with opciones.popover("Gestionar"):
                     st.markdown(f"**{p['nombre']}**")
                     st.link_button("Abrir modelo ↗", p["link"])
-                    if pendientes:
+                    if pendientes > 0:
+                        vincular_existente(pedido, p, pendientes)
                         if anticipadas:
                             st.caption(f"Pago anticipado · {anticipadas} u. · {p.get('fecha_anticipo')}")
                             if st.button("Desmarcar anticipo", key=f"anular_ant_{pid}_{anticipadas}"):

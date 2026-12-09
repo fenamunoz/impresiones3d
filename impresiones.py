@@ -42,20 +42,16 @@ def guardar_impresion(
         consumos = [
             dict(material=m, color=c, gramos=float(g)) for (m, c), g in (necesidades or {}).items()
         ]
-        respuesta = (
-            db_pedidos()
-            .rpc(
-                "registrar_bambu",
-                dict(
-                    p_tarea=tarea_bambu,
-                    p_producto=producto_activo["id"] if producto_activo else None,
-                    p_unidades=unidades,
-                    p_fila=fila,
-                    p_consumos=consumos,
-                ),
-            )
-            .execute()
+        parametros = dict(
+            p_tarea=tarea_bambu, p_producto=None, p_unidades=int(unidades),
+            p_fila=fila, p_consumos=consumos,
         )
+        funcion = "registrar_bambu"
+        if producto_activo is not None:
+            funcion = "guardar_bambu_pedido"
+            parametros.update(p_producto=int(producto_activo["id"]),
+                              p_pedido=int(producto_activo["pedido"]))
+        respuesta = db_pedidos().rpc(funcion, parametros).execute()
         return int(respuesta.data)
     if producto_activo:
         consumos = [dict(material=m, color=c, gramos=g) for (m, c), g in (necesidades or {}).items()]
