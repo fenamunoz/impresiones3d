@@ -20,6 +20,7 @@ def guardar_impresion(
     unidades=1,
     necesidades=None,
     tarea_bambu=None,
+    venta=None,
 ):
     fila = {
         "fecha": fecha,
@@ -38,6 +39,14 @@ def guardar_impresion(
         "ganancia": _a_float(ganancia),
     }
 
+    if persona == "Venta" and not producto_activo:
+        if not venta or not venta["cliente"].strip():
+            raise ValueError("Selecciona un pedido o ingresa el cliente.")
+        consumos = [dict(material=m, color=c, gramos=float(g)) for (m,c),g in (necesidades or {}).items()]
+        respuesta = db_pedidos().rpc("venta_nueva_3d", dict(
+            p_solicitud=venta["solicitud"], p_cliente=venta["cliente"], p_tarea=tarea_bambu,
+            p_fila=fila, p_consumos=consumos)).execute()
+        return int(respuesta.data)
     if tarea_bambu:
         consumos = [
             dict(material=m, color=c, gramos=float(g)) for (m, c), g in (necesidades or {}).items()

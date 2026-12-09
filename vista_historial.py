@@ -135,6 +135,8 @@ def mostrar_historial():
     # -----------------------------------------------------
 
     if historial_activo == "🖨️ Impresiones":
+        from ventas_ui import revisar_ventas
+        revisar_ventas(impresiones)
         if visibles.empty:
             st.info("Todavía no hay impresiones guardadas.")
 

@@ -115,6 +115,17 @@ def mostrar_nueva(
                     key="precio_venta_inline",
                 )
 
+    venta = None
+    if not activo and st.session_state.get("destino") == "Venta":
+        from ventas_ui import venta_nueva
+        venta = venta_nueva(trabajo)
+        if venta is None:
+            return
+        if not precio_venta:
+            st.caption("Ingresa el precio de venta debajo de Venta.")
+        if trabajo and not re.match(r"^https?://",link.strip(),re.I):
+            st.info("Agrega el link del modelo arriba para crear el pedido.")
+
     if activo and activo.get("destino") == "Venta":
         precio_venta = st.number_input(
             "Monto de venta de esta impresión ($)",
@@ -541,6 +552,7 @@ def mostrar_nueva(
                 type="primary",
                 disabled=(
                     bool(faltantes)
+                    or (venta is not None and (not precio_venta_actual or not re.match(r"^https?://",st.session_state.get("link_calculado",""),re.I)))
                     or not destino_actual
                     or (bool(trabajo) and tiempo_editado <= 0)
                     or peso_modelo <= 0
@@ -574,6 +586,7 @@ def mostrar_nueva(
                             costo_total,
                             precio_venta_actual,
                             ganancia,
+                            venta=venta,
                             producto_activo=activo,
                             unidades=unidades,
                             necesidades=necesidades,
@@ -586,7 +599,7 @@ def mostrar_nueva(
                         )
                         st.stop()
                     try:
-                        if necesidades and not activo and not trabajo:
+                        if necesidades and not activo and not trabajo and not venta:
                             descontar_inventario(necesidades, impresion_id)
                     except Exception:
                         # Si falla el descuento, quitamos la impresión recién creada
@@ -599,6 +612,9 @@ def mostrar_nueva(
                         + ("· stock actualizado ✅" if necesidades else "· sin descuento de stock ✅")
                     )
 
+                    if venta:
+                        st.session_state.pop("_venta_uuid", None)
+                        st.session_state["mensaje"] += f" · Pedido creado para {venta['cliente']}"
                     if trabajo and activo:
                         st.session_state["mensaje"] += (
                             f" · Pedido #{activo['pedido']} · {activo['nombre']} · {unidades} u. impresas"
