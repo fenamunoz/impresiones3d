@@ -406,36 +406,81 @@ def revisar(db, archivo, vinculos, por_id):
         grupos[i].append(k)
     if not grupos:
         return
-    with st.expander("Revisar tiempo y filamento de las vinculadas", expanded=True):
-        if aviso := st.session_state.pop("revision_ok",None):
-            st.success(aviso)
-        st.caption("Todas las vinculadas, sin filtros. Inicio a fin incluye pausas. Si faltan fechas se usa costTime. El peso de Bambu puede ser estimado.")
-        filas, opciones = [], {}
-        for i in sorted(grupos,reverse=True):
-            r = por_id.get(i) or {}
-            fila = {"ID":i,"Modelo":r.get("modelo"),"Placas":len(grupos[i]),"App (g)":r.get("gramos"),"App (min)":round(numero_seguro(r.get("horas"))*60,2)}
-            try:
-                g,h,fuente = propuesta([indice.get(k) for k in grupos[i]])
-                if not r:
-                    raise ValueError("Sin impresión")
-                cambio = abs(g-float(r["gramos"]))>.001 or abs(h-float(r["horas"]))*3600>1
-                fila.update({"Bambu (g)":g,"Bambu (min)":round(h*60,2),"Tiempo":fuente,"Estado":"Revisar" if cambio else "Coincide"})
-                if cambio:
-                    opciones[i]=(g,h)
-            except (TypeError,ValueError) as exc:
-                fila["Estado"]=str(exc)
-            filas.append(fila)
-        st.dataframe(filas,hide_index=True,use_container_width=True)
+    if aviso := st.session_state.pop("revision_ok", None):
+        st.success(aviso)
+    if not st.toggle("Comparar tiempo y filamento", key="comparar_placas", value=False):
+        return
+    opciones, faltan = {}, []
+
+    def duracion(horas):
+        segundos = round(horas * 3600)
+        return f"{segundos // 60} min {segundos % 60} s" if segundos < 60 else formatear_duracion(horas)
+
+    def peso(g):
+        return f"{g:.3f}".rstrip("0").rstrip(".").replace(".", ",") + " g"
+
+    for i in sorted(grupos, reverse=True):
+        r = por_id.get(i) or {}
+        try:
+            g, h, fuente = propuesta([indice.get(k) for k in grupos[i]])
+            if not r:
+                raise ValueError("No se encontró la impresión")
+            antes_g, antes_h = float(r["gramos"]), float(r["horas"])
+            cambios = []
+            if abs(antes_h-h)*3600 > 1:
+                a, b = duracion(antes_h), duracion(h)
+                if a == b:
+                    a, b = [f"{round(x*3600)//60} min {round(x*3600)%60} s" for x in (antes_h,h)]
+                cambios.append(f"Tiempo  {a} → {b}")
+            if abs(antes_g-g) > .001:
+                cambios.append(f"Filamento  {peso(antes_g)} → {peso(g)}")
+            if cambios:
+                opciones[i] = (g, h, fuente, cambios)
+        except (TypeError, ValueError, KeyError) as exc:
+            motivo = str(exc)
+            if motivo not in ("No se encontró la impresión", "Ausente, descartada o sin finalizar", "Falta peso o duración"):
+                motivo = "Faltan datos para comparar"
+            faltan.append(f"#{i} · {r.get('modelo') or 'Sin modelo'} · {motivo}")
+
+    with st.container(border=True):
+        if faltan:
+            with st.popover(f"Sin datos suficientes · {len(faltan)}"):
+                for texto in faltan:
+                    st.caption(texto)
         if not opciones:
-            st.info("No hay diferencias con datos completos para aplicar.")
+            st.caption("Sin diferencias entre las impresiones que se pudieron comparar.")
             return
-        i=st.selectbox("Impresión por corregir",list(opciones),index=None,format_func=lambda j:f'#{j} · {por_id[j]["modelo"]}')
-        if i is None:
+        seleccion = st.session_state.get("revision_impresa")
+        if seleccion not in opciones:
+            seleccion = None
+        if seleccion is None:
+            st.caption(f"App → Bambu · {len(opciones)} con diferencias · Se incluyen todas las vinculadas")
+            ids = list(opciones)
+            if len(ids) > 5:
+                pagina = st.selectbox("Página", list(range((len(ids)+4)//5)),
+                    format_func=lambda x: f"{5*x+1}–{min(5*x+5,len(ids))} de {len(ids)}",
+                    key="pagina_comparar")
+                ids = ids[5*pagina:5*pagina+5]
+            for i in ids:
+                nombre, detalle, accion = st.columns([5, 4, 1.5], vertical_alignment="center")
+                nombre.write(f"**#{i}** · {por_id[i].get('modelo') or 'Sin modelo'}")
+                for cambio in opciones[i][3]:
+                    detalle.caption(cambio)
+                accion.button("Revisar", key=f"ver_cambio_{i}",
+                              on_click=st.session_state.update, args=({"revision_impresa": i},))
             return
-        g,h=opciones[i]
-        for k in grupos[i]:
-            t=indice[k]
-            st.text(f'{k} · {t.get("title")} · {t.get("weight")} g · {t.get("startTime")} → {t.get("endTime")}')
+        i = seleccion
+        g, h, fuente, cambios = opciones[i]
+        st.button("← Volver a las diferencias", key="lista_cambios", type="tertiary",
+                  on_click=st.session_state.pop, args=("revision_impresa", None))
+        st.write(f"**#{i} · {por_id[i].get('modelo') or 'Sin modelo'}**")
+        st.caption("App → Bambu  ·  " + "  ·  ".join(cambios))
+        st.caption(f"{fuente} · El tiempo de inicio a fin incluye pausas. El peso puede ser estimado.")
+        with st.popover(f"Ver placas ({len(grupos[i])})"):
+            for k in grupos[i]:
+                t = indice[k]
+                st.write(f"{k} · {t.get('title') or 'Sin título'} · {peso(float(t['weight']))}")
+                st.caption(f"{t.get('startTime') or 'Sin inicio'} → {t.get('endTime') or 'Sin término'}")
         r=leer_supabase(db.table("impresiones").select("*").eq("id",i)).data[0]
         try:
             m=r["materiales"]
@@ -450,7 +495,7 @@ def revisar(db, archivo, vinculos, por_id):
         except (KeyError,ValueError,TypeError):
             st.warning("Falta desglose compatible de materiales, costos u horas. Se conserva el registro.")
             return
-        st.write(f'Consumo anterior con purga {previo:.2f} g · Tiempo anterior {float(r["horas"])*60:.2f} min')
+        st.write(f'Consumo anterior con purga {previo:.2f} g · Tiempo anterior {duracion(float(r["horas"]))}')
         clave=f'{i}_{g}_{h}_{previo}'
         total=st.number_input("Consumo total en gramos, incluida la purga",min_value=0.00001,value=float(g),format="%.3f",key="g"+clave)
         horas=st.number_input("Duración en minutos",min_value=0.00001,value=h*60,format="%.3f",key="h"+clave)/60
@@ -474,6 +519,7 @@ def revisar(db, archivo, vinculos, por_id):
                     st.error("No se pudo confirmar el cambio. Actualiza y revisa el SQL, los lotes y el stock.")
                     st.caption(str(getattr(e,"message",""))[:220])
                     return
+                st.session_state.pop("revision_impresa", None)
                 st.session_state["revision_ok"]=f"Impresión #{i} corregida."
                 st.rerun()
 
