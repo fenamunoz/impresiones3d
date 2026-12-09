@@ -12,8 +12,9 @@ from utilidades import formatear_clp
 
 def mostrar_fondo():
     st.subheader("💰 Fondo común")
-    with st.expander("Transferencias Itaú · Prueba de lectura"):
-        _prueba_itau()
+    with st.expander("Transferencias Itaú · Conciliar pagos"):
+        from conciliacion_itau import mostrar_conciliacion
+        mostrar_conciliacion(_leer_itau)
 
     impresiones_fondo = cargar_impresiones()
     pagos_fondo = cargar_pagos()
@@ -232,50 +233,6 @@ def _leer_itau(correo, clave):
             if llave in encontrados and encontrados[llave] != (cuando, monto):
                 dudosos.add(llave)
             encontrados[llave] = (cuando, monto)
-    return [(k[0], *v) for k, v in encontrados.items() if k not in dudosos], omitidos + len(dudosos), len(ids)
+    return [(k[0], k[1], *v) for k, v in encontrados.items() if k not in dudosos], omitidos + len(dudosos), len(ids)
 
 
-def _prueba_itau():
-    import hmac
-    import imaplib
-    st.caption("Solo lectura · Hasta 20 correos coincidentes de los últimos 30 días en Recibidos. No registra pagos ni guarda correos.")
-    cfg = st.secrets.get("gmail", {})
-    acceso = str(cfg.get("acceso", "")).strip()
-    correo = str(cfg.get("correo", "")).strip()
-    clave = "".join(str(cfg.get("clave", "")).split())
-    if not correo or not clave or len(acceso) < 16 or acceso.replace(" ", "") == clave:
-        st.info("Revisa correo, clave y acceso en [gmail]. Usa un código de acceso distinto de la clave y de al menos 16 caracteres.")
-        return
-    with st.form("prueba_itau", clear_on_submit=True):
-        codigo = st.text_input("Código de acceso del equipo", type="password",
-                               help="Usa el código que definiste en acceso. Nunca ingreses tu contraseña de Gmail.")
-        pulsado = st.form_submit_button("Probar lectura")
-    if not pulsado:
-        return
-    if not hmac.compare_digest(codigo.strip().encode(), acceso.encode()):
-        st.warning("Código incorrecto.")
-        return
-    try:
-        with st.spinner("Consultando Gmail…"):
-            filas, omitidos, total = _leer_itau(correo, clave)
-    except imaplib.IMAP4.abort:
-        st.error("Se interrumpió la conexión con Gmail. Intenta nuevamente.")
-        return
-    except imaplib.IMAP4.error:
-        st.error("Gmail rechazó el acceso o la consulta. Revisa el correo y la contraseña de aplicación en Secrets.")
-        return
-    except OSError:
-        st.error("No se pudo conectar con Gmail por IMAP seguro. Revisa la conexión del servidor.")
-        return
-    except Exception:
-        st.error("No se pudo completar la consulta. No se modificaron los pagos.")
-        return
-    st.success(f"Gmail conectado · {total} correos encontrados · {len(filas)} comprobantes únicos reconocidos")
-    if not total:
-        st.caption("Revisa que el correo esté en Recibidos y que el asunto de prueba sea PRUEBA ITAU 3D.")
-    if omitidos:
-        st.warning(f"{omitidos} casos con formato incompleto, tamaño excesivo o datos contradictorios.")
-    for prueba, cuando, valor in filas:
-        tipo = "Prueba" if prueba else "Por verificar"
-        st.write(f"**{tipo}** · {cuando:%d/%m/%Y %H:%M} · {formatear_clp(valor)}")
-    st.caption("El correo por sí solo no acredita un abono. Verifica la cartola antes de validar un pago.")

@@ -222,12 +222,12 @@ def mostrar_historial():
                                 on_click=ver_persona_ui,
                                 args=(valor,),
                             )
-                        elif pos == 1 and enlace.lower().startswith(("https://", "http://")):
+                        elif pos == 5 and enlace.lower().startswith(("https://", "http://")):
                             celda.markdown(
                                 f'<a href="{escape(enlace, quote=True)}" target="_blank" '
                                 'rel="noopener noreferrer" title="Abrir modelo en otra pestaña" '
                                 'style="color:#65b5ff !important; text-decoration:underline">'
-                                f"{int(valor)}</a>",
+                                f"{escape(str(valor))}</a>",
                                 unsafe_allow_html=True,
                             )
                         else:
